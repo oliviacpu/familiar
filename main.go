@@ -44,6 +44,8 @@ func main() {
 		err = cmdSetup(os.Args[2:])
 	case "run":
 		err = cmdRun()
+	case "tray":
+		err = cmdTray()
 	case "once":
 		err = cmdOnce()
 	case "temps":
@@ -80,6 +82,8 @@ func usage() {
   familiar drives      Print each drive's health (temperature, wear, errors).
   familiar temps       List every temperature sensor, and which ones count as CPU and GPU.
   familiar run         Keep reporting (what the login item runs).
+  familiar tray        Only show the menu, from what another copy sends over MQTT (for one
+                       that runs without a tray, such as a Windows boot task). Sends nothing.
   familiar install     Start familiar at login (macOS, Windows and Linux desktops).
   familiar uninstall   Stop starting it at login.
   familiar version

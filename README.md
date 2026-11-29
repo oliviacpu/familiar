@@ -74,6 +74,12 @@ Settings are in `config.json` in the user's config folder (`~/Library/Applicatio
 
 The icon's menu is titled with the computer's name and when it last reported, with any sending problem under it. The readings that have somewhere to look closer open it when clicked: CPU and activity open Activity Monitor (on its CPU tab), Task Manager or the system monitor; memory, storage, GPU, network and battery open their own tab or settings page. The rest are labels.
 
+## Reporting before sign-in, with the menu after
+
+A login item only runs once someone signs in. To report from boot, run `familiar run` as a boot task instead: on Windows a scheduled task with a boot trigger that runs as the user without storing a password (logon type S4U, highest privileges for drive health), with `FAMILIAR_CONFIG` pointing at the settings file. Windows runs it in session 0, which has no taskbar, so it can't show its icon.
+
+`familiar tray` puts the icon back. It only shows the menu: it follows what the reporting copy sends over MQTT (the retained state and availability), with its own client ID and its own log (`familiar-tray.log`), and sends nothing, so the two never collide. It also says when the reporter stops: "Not reporting" once its availability goes offline, or "No reading since…" after three intervals without one. Start it at sign-in (a login item or a scheduled task with a logon trigger) as a separate copy, `familiar-tray.exe`, so `familiar install` and updates, which stop other `familiar.exe` processes, leave it alone. It needs MQTT; it doesn't update itself.
+
 ## Updates
 
 Installed copies update themselves. A few minutes after starting, and every 6 hours after that, familiar checks the latest release here. If there's a newer version it downloads the build for its platform and installs it only if:
