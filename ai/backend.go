@@ -45,6 +45,8 @@ type slot struct {
 	Processed *float64        `json:"n_prompt_tokens_processed"`
 	Cache     *float64        `json:"n_prompt_tokens_cache"`
 	NextToken json.RawMessage `json:"next_token"`
+
+	dec *int // tokens written, for a slot made from PolyStrata's metrics
 }
 
 func parseSlots(body []byte) ([]slot, bool) {
@@ -58,6 +60,9 @@ func parseSlots(body []byte) ([]slot, bool) {
 // decoded is the tokens written so far: next_token is a list on newer builds,
 // one object on older ones.
 func (s slot) decoded() int {
+	if s.dec != nil {
+		return *s.dec
+	}
 	var n struct {
 		NDecoded *float64 `json:"n_decoded"`
 	}
@@ -200,6 +205,12 @@ func polyRequests(m *polyMetrics, model string, now time.Time) []Request {
 		if q.Decode == nil {
 			q.Decode = perSecond(r.OutputTokens, r.DecodeMs)
 		}
+		if read != nil && r.PromptMs != nil {
+			q.readTok, q.readSec = *read, *r.PromptMs/1000
+		}
+		if r.OutputTokens != nil && r.DecodeMs != nil {
+			q.outTok, q.outSec = *r.OutputTokens, *r.DecodeMs/1000
+		}
 		if r.PromptTokens != nil && *r.PromptTokens > 0 && r.Reused != nil {
 			q.CacheHit = ptr(round(100**r.Reused / *r.PromptTokens, 1))
 		}
@@ -258,8 +269,9 @@ type llamaState struct {
 	propsAt time.Time
 }
 
-// refreshLlama reads a llama-server on its own: /health, /props, /slots and
-// /metrics. Its model is the one /v1/models named.
+// refreshLlama reads a llama-server on its own: /health and what the sampler
+// needs (/slots, and /metrics when it was started with --metrics) every read,
+// /props once a minute. Its model is the one /v1/models named.
 func (c *Collector) refreshLlama(ctx context.Context, e *engine, now time.Time, v *Engine, onLive func(LiveUpdate)) (time.Duration, error) {
 	status, _, err := e.cl.get(ctx, "/health", "")
 	if err != nil {
@@ -267,6 +279,7 @@ func (c *Collector) refreshLlama(ctx context.Context, e *engine, now time.Time, 
 	}
 	if status == 503 {
 		v.State = StateLoading
+		c.live(e, now, e.samp.unloaded(now), onLive)
 		return c.idle, nil
 	}
 	if status != 200 {
@@ -292,7 +305,9 @@ func (c *Collector) refreshLlama(ctx context.Context, e *engine, now time.Time, 
 		r.prom = parseProm(body)
 	}
 	c.applyLlama(e, v, r, v.Model)
-	return c.idle, nil
+	c.count(e, now, r.prom)
+	c.observe(e, now, followed(r, e.samp), v.Model, onLive)
+	return c.next(e, now, false), nil
 }
 
 // llamaRead is one read of a llama-server's /props, /slots and /metrics.
@@ -312,14 +327,14 @@ func (c *Collector) applyLlama(e *engine, v *Engine, r llamaRead, model string) 
 		v.Version = r.props.build
 	}
 	if r.slotsOK {
-		if s := pickSlot(r.slots, nil); s != nil {
+		var task *int
+		if e.samp != nil {
+			task = e.samp.task
+		}
+		if s := pickSlot(r.slots, task); s != nil {
 			used = s.used()
 			if window == nil {
 				window = intp(s.NCtx)
-			}
-			if s.Busy {
-				v.Busy = true
-				v.State = StateBusy
 			}
 		}
 	}
