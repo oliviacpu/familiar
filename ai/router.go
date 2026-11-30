@@ -35,17 +35,17 @@ type routerAnswer struct {
 // client, path and error text aren't read; of the fallback and the error,
 // only whether there was one.
 type routerCall struct {
-	ID       *float64        `json:"id"`
-	Start    *float64        `json:"start"` // epoch milliseconds, its clock
-	Host     string          `json:"host"`
-	Model    *string         `json:"model"`
-	Effort   *string         `json:"effort"`
-	Fallback json.RawMessage `json:"fallback"`
-	Status   *float64        `json:"status"`
-	First    *float64        `json:"first"`
-	End      *float64        `json:"end"`
-	Error    json.RawMessage `json:"error"`
-	Finish   *string         `json:"finish"`
+	ID       *float64 `json:"id"`
+	Start    *float64 `json:"start"` // epoch milliseconds, its clock
+	Host     string   `json:"host"`
+	Model    *string  `json:"model"`
+	Effort   *string  `json:"effort"`
+	Fallback given    `json:"fallback"`
+	Status   *float64 `json:"status"`
+	First    *float64 `json:"first"`
+	End      *float64 `json:"end"`
+	Error    given    `json:"error"`
+	Finish   *string  `json:"finish"`
 	Usage    *struct {
 		Prompt   *float64 `json:"prompt"` // cached ones included
 		Cached   *float64 `json:"cached"`
@@ -55,9 +55,13 @@ type routerCall struct {
 	} `json:"usage"` // with LocalAI's request timings; null until the reply reports any
 }
 
-func present(r json.RawMessage) bool {
-	s := bytes.TrimSpace(r)
-	return len(s) > 0 && string(s) != "null"
+// given is whether a field was there and not null. The decoder skips what
+// it holds, so a call's error text and fallback are never kept.
+type given bool
+
+func (g *given) UnmarshalJSON(b []byte) error {
+	*g = given(string(bytes.TrimSpace(b)) != "null")
+	return nil
 }
 
 func (q routerCall) id() int64 {
@@ -68,7 +72,7 @@ func (q routerCall) id() int64 {
 }
 
 func (q routerCall) failed() bool {
-	return present(q.Error) || (q.Status != nil && *q.Status >= 400)
+	return bool(q.Error) || (q.Status != nil && *q.Status >= 400)
 }
 
 // routerTrack is what's kept between reads of the router.
@@ -78,7 +82,6 @@ type routerTrack struct {
 	top               int64          // the newest call's number at the last read
 	fallbacks, errors int64
 	busy              map[*engine]bool // engines with a routed call running at the last read
-	logged            bool
 }
 
 // routed is the router's last read, for the engines it sends calls to.
@@ -95,28 +98,33 @@ func msTime(ms float64, off time.Duration) time.Time {
 // refreshRouter reads /router/state: calls in flight and since it started,
 // fallbacks and errors among the calls it finished since the last read,
 // hosts that are down, and the newest call's time to its first token. It's
-// read every 15 s, and every second while a call runs.
+// read every 15 s, and every second while a call runs. Once its port answers
+// /router/state like something else, it's asked nothing ever again
+// (markNotRouter).
 func (c *Collector) refreshRouter(ctx context.Context, e *engine, onLive func(LiveUpdate)) time.Duration {
 	now := c.now()
 	t := &e.rt
 	rv := Router{URL: e.cl.url(), State: StateOff, Fallbacks: t.fallbacks, Errors: t.errors}
+	const notRouter = "doesn't answer like LocalAI's router"
+	if c.isNotRouter(e.cfg) {
+		rv.Note = notRouter
+		c.setRouter(e, rv, nil, now, onLive)
+		return c.reprobe
+	}
 	var a routerAnswer
 	status, body, err := e.cl.get(ctx, "/router/state", "")
 	switch {
 	case err != nil:
 		rv.Note = "not answering"
 	case status != 200 || !isRouterState(body) || json.Unmarshal(body, &a) != nil:
-		rv.Note = "doesn't answer like LocalAI's router"
-		if !t.logged {
-			c.logf("ai: %s doesn't answer like LocalAI's router; asking it nothing else", e.cl.url())
-			t.logged = true
-		}
+		rv.Note = notRouter
+		c.markNotRouter(e.cfg)
+		c.logf("ai: %s doesn't answer like LocalAI's router; asking it nothing else", e.cl.url())
 	}
 	if rv.Note != "" {
 		c.setRouter(e, rv, nil, now, onLive)
 		return c.routerIdle
 	}
-	t.logged = false
 
 	var off time.Duration
 	if a.Now != nil {
@@ -147,7 +155,7 @@ func (c *Collector) refreshRouter(ctx context.Context, e *engine, onLive func(Li
 		if !t.primed || t.counted[id] { // what it did before Familiar started isn't counted
 			continue
 		}
-		if present(q.Fallback) {
+		if q.Fallback {
 			t.fallbacks++
 		}
 		if q.failed() {

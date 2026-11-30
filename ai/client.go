@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -55,10 +56,11 @@ var errNotAllowed = errors.New("not a path Familiar reads")
 
 // client reads one server. Its only request is a GET of an allowed path.
 type client struct {
-	kind string
-	base url.URL // scheme and host, nothing else
-	http *http.Client
-	auth *keyFile // Hermes's: sent once a server has answered 401, never otherwise
+	kind  string
+	base  url.URL // scheme and host, nothing else
+	http  *http.Client
+	auth  *keyFile    // Hermes's key, shared by the clients of its servers
+	asked atomic.Bool // this server has answered 401: only then does the key go with its requests
 }
 
 func newClient(kind, raw string) (*client, error) {
@@ -104,13 +106,15 @@ func checkURL(raw string) (*url.URL, error) {
 // get asks for one allowed path. A status other than 200 isn't an error: a
 // 503 says a front holds no model. The answer is cut off past maxBody. With
 // a key file, a 401 reads the key (or reads it again, if the file changed)
-// and asks once more with it.
+// and asks once more with it; from then on the key goes with every request
+// to this server, and to no other server until that one answers 401 too.
 func (c *client) get(ctx context.Context, path, accept string) (int, []byte, error) {
 	if !allowed[c.kind][path] {
 		return 0, nil, fmt.Errorf("%s %s: %w", c.kind, path, errNotAllowed)
 	}
 	status, data, sent, err := c.do(ctx, path, accept)
 	if err == nil && status == http.StatusUnauthorized && c.auth != nil {
+		c.asked.Store(true)
 		if key := c.auth.reload(); key != "" && key != sent {
 			status, data, _, err = c.do(ctx, path, accept)
 		}
@@ -135,7 +139,7 @@ func (c *client) do(ctx context.Context, path, accept string) (int, []byte, stri
 	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", "familiar")
 	key := ""
-	if c.auth != nil {
+	if c.auth != nil && c.asked.Load() {
 		if key = c.auth.current(); key != "" {
 			req.Header.Set("Authorization", "Bearer "+key)
 		}

@@ -3,8 +3,11 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -96,9 +99,15 @@ func TestHermes(t *testing.T) {
 	if v = read(); v.URL != moved.srv.URL || v.State != StateUnloaded {
 		t.Errorf("moved: %+v", v)
 	}
+	// The key goes only to a server that has asked for it: not to the new port before its 401.
 	if got := moved.requests(); len(got) < 2 || got[0] != "GET /v1/models" || got[1] != "GET /v1/models +key" {
 		t.Errorf("the moved server was asked %v", got)
 	}
+	child.mu.Lock()
+	if child.keyed != 0 {
+		t.Errorf("the model's own server, which never asked for a key, got it %d times", child.keyed)
+	}
+	child.mu.Unlock()
 
 	// server.json naming another machine, or gone: nothing is asked of anyone.
 	before := len(moved.requests())
@@ -106,6 +115,15 @@ func TestHermes(t *testing.T) {
 	os.Chtimes(h.file, clk.Now().Add(3*time.Second), clk.Now().Add(3*time.Second))
 	if v = read(); v.State != StateOff || !strings.Contains(v.Note, "another machine") {
 		t.Errorf("elsewhere: %+v", v)
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 { // root reads it anyway
+		os.WriteFile(h.file, []byte(`{"base_url":"http://127.0.0.1:1/v1"}`), 0o600)
+		os.Chmod(h.file, 0)
+		os.Chtimes(h.file, clk.Now().Add(4*time.Second), clk.Now().Add(4*time.Second))
+		if v = read(); v.State != StateOff || strings.Contains(v.Note, filepath.Dir(h.file)) || !strings.Contains(v.Note, "server.json") {
+			t.Errorf("unreadable: %+v", v)
+		}
+		os.Chmod(h.file, 0o600)
 	}
 	os.Remove(h.file)
 	if v = read(); v.State != StateOff || !strings.Contains(v.Note, "gone") {
@@ -168,6 +186,12 @@ func TestRouterModels(t *testing.T) {
 	if got := childURL("http://192.0.2.7:52846", routerModel{port: 50123}); got != "" {
 		t.Errorf("a router on another machine: %q", got)
 	}
+	// The router's own port, however its address spells it.
+	for base, port := range map[string]int{"http://127.0.0.1": 80, "https://127.0.0.1": 443, "http://localhost:52846": 52846, "http://[::1]:8080": 8080} {
+		if got := childURL(base, routerModel{host: "127.0.0.1", port: port}); got != "" {
+			t.Errorf("%s, port %d: %q is the router itself", base, port, got)
+		}
+	}
 }
 
 func TestReadHermesBase(t *testing.T) {
@@ -194,8 +218,19 @@ func TestReadHermesBase(t *testing.T) {
 			t.Errorf("%s: %v", body, err)
 		}
 	}
-	if _, _, err := readHermesBase(filepath.Join(dir, "missing.json")); !os.IsNotExist(err) {
+	if _, _, err := readHermesBase(filepath.Join(dir, "missing.json")); !errors.Is(err, fs.ErrNotExist) || strings.Contains(err.Error(), dir) {
 		t.Errorf("missing: %v", err)
+	}
+	// Its errors become the engine's published note: the file's name, never its path.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 { // root reads it anyway
+		p := write(`{"base_url":"http://127.0.0.1:52846/v1"}`)
+		if err := os.Chmod(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(p, 0o600)
+		if _, _, err := readHermesBase(p); err == nil || strings.Contains(err.Error(), dir) || !strings.Contains(err.Error(), "server.json") {
+			t.Errorf("unreadable: %v", err)
+		}
 	}
 }
 

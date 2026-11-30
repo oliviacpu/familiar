@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -37,16 +38,39 @@ func parseProps(body []byte) (*props, bool) {
 // slot is one of a llama-server's /slots, in the shape the MLX backend and
 // polystrataSlot also give. Only counts are decoded.
 type slot struct {
-	ID        *float64        `json:"id"`
-	IDTask    *float64        `json:"id_task"`
-	NCtx      *float64        `json:"n_ctx"`
-	Busy      bool            `json:"is_processing"`
-	NPrompt   *float64        `json:"n_prompt_tokens"`
-	Processed *float64        `json:"n_prompt_tokens_processed"`
-	Cache     *float64        `json:"n_prompt_tokens_cache"`
-	NextToken json.RawMessage `json:"next_token"`
+	ID        *float64  `json:"id"`
+	IDTask    *float64  `json:"id_task"`
+	NCtx      *float64  `json:"n_ctx"`
+	Busy      bool      `json:"is_processing"`
+	NPrompt   *float64  `json:"n_prompt_tokens"`
+	Processed *float64  `json:"n_prompt_tokens_processed"`
+	Cache     *float64  `json:"n_prompt_tokens_cache"`
+	NextToken nextToken `json:"next_token"`
 
 	dec *int // tokens written, for a slot made from PolyStrata's metrics
+}
+
+// nextToken is a slot's next_token, of which only n_decoded is kept: it's a
+// list on newer builds, one object on older ones. The rest of it (the
+// stopping word among it) is skipped by the decoder, never kept.
+type nextToken struct{ decoded *float64 }
+
+func (n *nextToken) UnmarshalJSON(b []byte) error {
+	type token struct {
+		NDecoded *float64 `json:"n_decoded"`
+	}
+	var list []token
+	if json.Unmarshal(b, &list) == nil {
+		if len(list) > 0 {
+			n.decoded = list[0].NDecoded
+		}
+		return nil
+	}
+	var one token
+	if json.Unmarshal(b, &one) == nil {
+		n.decoded = one.NDecoded
+	}
+	return nil
 }
 
 func parseSlots(body []byte) ([]slot, bool) {
@@ -57,24 +81,12 @@ func parseSlots(body []byte) ([]slot, bool) {
 	return s, true
 }
 
-// decoded is the tokens written so far: next_token is a list on newer builds,
-// one object on older ones.
+// decoded is the tokens written so far.
 func (s slot) decoded() int {
 	if s.dec != nil {
 		return *s.dec
 	}
-	var n struct {
-		NDecoded *float64 `json:"n_decoded"`
-	}
-	var list []struct {
-		NDecoded *float64 `json:"n_decoded"`
-	}
-	if json.Unmarshal(s.NextToken, &list) == nil && len(list) > 0 {
-		n = list[0]
-	} else {
-		_ = json.Unmarshal(s.NextToken, &n)
-	}
-	return num(n.NDecoded)
+	return num(s.NextToken.decoded)
 }
 
 func (s slot) task() *int { return intp(s.IDTask) }
@@ -375,6 +387,10 @@ func contextOf(window, used *int) *Context {
 	return c
 }
 
+// maxSizes is how many model files' sizes an engine keeps; past it they're
+// looked up again.
+const maxSizes = 64
+
 // modelFile is the name of the weights a server says it loaded, and their
 // size when the file is on this machine (a server on loopback). Sizes are
 // looked up once per path.
@@ -386,11 +402,11 @@ func (c *Collector) modelFile(e *engine, path string) (string, *int64) {
 	if !isLoopback(e.cfg.URL) {
 		return name, nil
 	}
-	if e.sizes == nil {
-		e.sizes = map[string]*int64{}
-	}
 	size, ok := e.sizes[path]
 	if !ok {
+		if e.sizes == nil || len(e.sizes) >= maxSizes {
+			e.sizes = map[string]*int64{}
+		}
 		size = fileSize(path)
 		e.sizes[path] = size
 	}
@@ -398,6 +414,23 @@ func (c *Collector) modelFile(e *engine, path string) (string, *int64) {
 }
 
 var splitGGUF = regexp.MustCompile(`^(.*)-(\d{5})-of-(\d{5})\.gguf$`)
+
+// escapeGlob makes a path match only itself as a filepath.Glob pattern: a
+// folder or model named with [, * or ? is no pattern.
+func escapeGlob(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '*' || r == '?' || r == '[':
+			b.WriteString("[" + string(r) + "]")
+		case r == '\\' && runtime.GOOS != "windows": // on Windows it's the separator, never an escape
+			b.WriteString(`\\`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 // fileSize is a model's size on disk: the file, every part of a split GGUF,
 // or the files in a model folder.
@@ -409,7 +442,7 @@ func fileSize(path string) *int64 {
 	if !st.IsDir() {
 		n := st.Size()
 		if m := splitGGUF.FindStringSubmatch(path); m != nil {
-			if parts, err := filepath.Glob(m[1] + "-*-of-" + m[3] + ".gguf"); err == nil && len(parts) > 1 {
+			if parts, err := filepath.Glob(escapeGlob(m[1]) + "-[0-9][0-9][0-9][0-9][0-9]-of-" + m[3] + ".gguf"); err == nil && len(parts) > 1 {
 				n = 0
 				for _, p := range parts {
 					if s, err := os.Stat(p); err == nil {

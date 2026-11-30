@@ -56,13 +56,15 @@ type claudeCall struct {
 	start, end                     time.Time
 }
 
-// claudeLine is all Familiar decodes of a line.
+// claudeLine is all Familiar decodes of a line. Of cwd, only the folder's
+// name is kept.
 type claudeLine struct {
 	Type        string        `json:"type"`
 	Subtype     string        `json:"subtype"`
 	SessionID   string        `json:"sessionId"`
 	IsSidechain bool          `json:"isSidechain"`
 	Timestamp   string        `json:"timestamp"`
+	Cwd         string        `json:"cwd"`
 	Message     claudeMessage `json:"message"`
 	Compact     claudeCompact `json:"compactMetadata"`
 }
@@ -225,8 +227,7 @@ func newClaudeConv(root, path string) *claudeConv {
 	if err != nil {
 		rel = filepath.Base(path)
 	}
-	parts := strings.Split(filepath.ToSlash(rel), "/")
-	c.project = clip(parts[0], 128)
+	parts := strings.Split(filepath.ToSlash(rel), "/") // parts[0] is the whole working folder's path, encoded: never published
 	c.id = clip(strings.TrimSuffix(parts[len(parts)-1], ".jsonl"), 128)
 	if len(parts) == 4 && parts[2] == "subagents" {
 		c.parent, c.subagent = clip(parts[1], 128), true
@@ -241,6 +242,9 @@ func (c *claudeConv) add(line []byte) {
 	var l claudeLine
 	if json.Unmarshal(line, &l) != nil || (l.IsSidechain && !c.subagent) {
 		return
+	}
+	if l.Cwd != "" {
+		c.project = clip(folderName(l.Cwd), 128)
 	}
 	ts, _ := time.Parse(time.RFC3339Nano, l.Timestamp)
 	if !ts.IsZero() {
@@ -313,6 +317,13 @@ func (c *claudeConv) session(window *int, origin string, mtime time.Time) (Sessi
 	}
 	s.Context = withContext(used, window)
 	return s, true
+}
+
+// folderName is the last part of a folder's path: the rest names the home
+// folder, and isn't published.
+func folderName(p string) string {
+	p = strings.TrimRight(p, `/\`)
+	return p[strings.LastIndexAny(p, `/\`)+1:]
 }
 
 func timep(t time.Time) *time.Time {

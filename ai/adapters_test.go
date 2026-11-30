@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -268,5 +269,97 @@ func TestSlots(t *testing.T) {
 	}
 	if _, ok := parseSlots([]byte(`{"status":"idle"}`)); ok {
 		t.Error("an error object taken for slots")
+	}
+}
+
+// holdsText fails when anything reachable from v (strings and bytes, raw
+// JSON among them, in exported fields or not) carries text.
+func holdsText(t *testing.T, what string, v any, text string) {
+	t.Helper()
+	var walk func(r reflect.Value, at string)
+	walk = func(r reflect.Value, at string) {
+		switch r.Kind() {
+		case reflect.Pointer, reflect.Interface:
+			if !r.IsNil() {
+				walk(r.Elem(), at)
+			}
+		case reflect.Struct:
+			for i := 0; i < r.NumField(); i++ {
+				walk(r.Field(i), at+"."+r.Type().Field(i).Name)
+			}
+		case reflect.Slice, reflect.Array:
+			if r.Type().Elem().Kind() == reflect.Uint8 {
+				if r.Kind() == reflect.Slice && strings.Contains(string(r.Bytes()), text) {
+					t.Errorf("%s keeps text at %s", what, at)
+				}
+				return
+			}
+			for i := 0; i < r.Len(); i++ {
+				walk(r.Index(i), fmt.Sprintf("%s[%d]", at, i))
+			}
+		case reflect.Map:
+			for _, k := range r.MapKeys() {
+				walk(k, at+"{key}")
+				walk(r.MapIndex(k), at+"{value}")
+			}
+		case reflect.String:
+			if strings.Contains(r.String(), text) {
+				t.Errorf("%s keeps text at %s", what, at)
+			}
+		}
+	}
+	walk(reflect.ValueOf(v), "")
+}
+
+// llama.cpp's next_token carries the stopping word, and a router call its
+// error's text: only the count and whether there was one are kept.
+func TestRepliesTextIsNotKept(t *testing.T) {
+	const sentinel = "SENTINEL-reply-text"
+	slots, ok := parseSlots([]byte(`[{"id":0,"id_task":3,"is_processing":true,"next_token":[{"has_next_token":true,"n_remain":-1,"n_decoded":7,"stopping_word":"` + sentinel + `"}]},
+		{"id":1,"id_task":4,"is_processing":false,"next_token":{"n_decoded":2,"stopping_word":"` + sentinel + `"}}]`))
+	if !ok || slots[0].decoded() != 7 || slots[1].decoded() != 2 {
+		t.Fatalf("%v %+v", ok, slots)
+	}
+	holdsText(t, "a slot", slots, sentinel)
+	var a routerAnswer
+	if err := json.Unmarshal([]byte(`{"now":1,"hosts":[],"live":[],"recent":[{"id":1,"start":1,"end":2,"host":"mac","status":200,
+		"error":"`+sentinel+`","fallback":{"from":"`+sentinel+`"}},{"id":2,"start":1,"end":2,"host":"mac","status":200,"error":null,"fallback":null}]}`), &a); err != nil {
+		t.Fatal(err)
+	}
+	if !a.Recent[0].failed() || a.Recent[1].failed() {
+		t.Errorf("failed: %+v", a.Recent)
+	}
+	holdsText(t, "a router call", a, sentinel)
+}
+
+// A split GGUF's parts are found however its folder or name is spelled, and
+// the sizes kept stay few.
+func TestModelFileSizes(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "models [new]")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string, n int) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, make([]byte, n), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	first := write("gemma[4]-00001-of-00002.gguf", 100)
+	write("gemma[4]-00002-of-00002.gguf", 50)
+	if n := fileSize(first); n == nil || *n != 150 {
+		t.Errorf("split: %v", n)
+	}
+	c := New(Config{Logf: func(string, ...any) {}})
+	e := &engine{cfg: EngineConfig{URL: "http://127.0.0.1:8080"}}
+	for i := range 200 {
+		c.modelFile(e, filepath.Join(dir, fmt.Sprintf("m%d.gguf", i)))
+	}
+	if len(e.sizes) > 64 {
+		t.Errorf("%d sizes kept", len(e.sizes))
+	}
+	if name, size := c.modelFile(e, first); name != "gemma[4]-00001-of-00002.gguf" || size == nil || *size != 150 {
+		t.Errorf("%q %v", name, size)
 	}
 }

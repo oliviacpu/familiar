@@ -158,3 +158,21 @@ func TestEngineDownAndBack(t *testing.T) {
 		t.Errorf("back: %+v", v)
 	}
 }
+
+// A configured engine that answers like another kind is checked again once a
+// minute, not at the idle pace.
+func TestMismatchedEngineBacksOff(t *testing.T) {
+	clk := newClock()
+	swap := newFakeSwap(t, clk)
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "mine", Kind: KindOllama, URL: swap.srv.URL}}, nil)
+	e := c.engines[0]
+	if d := c.pass(context.Background(), nil)[e]; d != reprobeEvery {
+		t.Errorf("next in %v, want %v", d, reprobeEvery)
+	}
+	if d := c.refresh(context.Background(), e, nil); d != reprobeEvery {
+		t.Errorf("next in %v, want %v", d, reprobeEvery)
+	}
+	if v := engineNamed(t, c.Snapshot(), "mine"); v.State != StateOff {
+		t.Errorf("%+v", v)
+	}
+}

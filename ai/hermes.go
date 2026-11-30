@@ -33,35 +33,62 @@ func hermesFile() string {
 }
 
 // readHermesBase reads the server's address from server.json, decoding
-// base_url alone. It must be on this machine. Its errors leave the address
-// out.
+// base_url alone. It must be on this machine. Its errors name the file and
+// never its path (they become the engine's published note), nor the address.
 func readHermesBase(path string) (string, time.Time, error) {
+	name := filepath.Base(path)
 	st, err := os.Stat(path)
 	if err != nil {
-		return "", time.Time{}, err
+		return "", time.Time{}, fileError{name, err}
 	}
 	if st.Size() > 1<<20 {
-		return "", st.ModTime(), errors.New("is too large")
+		return "", st.ModTime(), errors.New(name + " is too large")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", st.ModTime(), err
+		return "", st.ModTime(), fileError{name, err}
 	}
 	var f struct {
 		BaseURL string `json:"base_url"`
 	}
 	if json.Unmarshal(data, &f) != nil {
-		return "", st.ModTime(), errors.New("isn't JSON")
+		return "", st.ModTime(), errors.New(name + " isn't JSON")
 	}
 	u, err := url.Parse(strings.TrimSpace(f.BaseURL))
 	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return "", st.ModTime(), errors.New("has no server address in base_url")
+		return "", st.ModTime(), errors.New(name + " has no server address in base_url")
 	}
 	base := u.Scheme + "://" + u.Host
 	if !isLoopback(base) {
-		return "", st.ModTime(), errors.New("names a server on another machine; it's left alone")
+		return "", st.ModTime(), errors.New(name + " names a server on another machine; it's left alone")
 	}
 	return base, st.ModTime(), nil
+}
+
+// fileError is why a file couldn't be read, by its name alone: the path an
+// os error carries names the home folder.
+type fileError struct {
+	name string
+	err  error
+}
+
+func (f fileError) Error() string {
+	switch {
+	case errors.Is(f.err, fs.ErrNotExist):
+		return f.name + ": not found"
+	case errors.Is(f.err, fs.ErrPermission):
+		return f.name + ": can't be read (permission denied)"
+	}
+	return f.name + ": can't be read"
+}
+
+// Unwrap is the cause without its path, for errors.Is.
+func (f fileError) Unwrap() error {
+	var pe *fs.PathError
+	if errors.As(f.err, &pe) {
+		return pe.Err
+	}
+	return f.err
 }
 
 // hermesCand is the search for Hermes's server, from its server.json.
@@ -96,7 +123,7 @@ func (c *Collector) probeHermes(ctx context.Context) *engine {
 	base, mtime, err := readHermesBase(h.path)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) && h.logged != err.Error() {
-			c.logf("ai: Hermes's server.json %v", err)
+			c.logf("ai: Hermes's %v", err)
 			h.logged = err.Error()
 		}
 		return nil
@@ -151,7 +178,7 @@ func (c *Collector) followHermes(e *engine, now time.Time, onLive func(LiveUpdat
 	base, mtime, err := readHermesBase(h.path)
 	h.mtime = mtime
 	if err != nil {
-		h.gone = "Hermes's server.json " + err.Error()
+		h.gone = "Hermes's " + err.Error()
 		return
 	}
 	h.gone = ""
@@ -240,10 +267,12 @@ func argValue(args []string, names ...string) string {
 }
 
 // childURL is where a loaded model's own server answers: on this machine,
-// at the port its args give. "" when that isn't on loopback.
+// at the port its args give. "" when that isn't on loopback, or is the
+// router's own port, however the router's address spells it (a default port
+// is none at all).
 func childURL(routerBase string, m routerModel) string {
 	u, err := url.Parse(routerBase)
-	if err != nil || m.port == 0 || !isLoopback(routerBase) || strconv.Itoa(m.port) == u.Port() {
+	if err != nil || m.port == 0 || !isLoopback(routerBase) {
 		return ""
 	}
 	switch h := strings.Trim(m.host, "[]"); h {
@@ -253,7 +282,11 @@ func childURL(routerBase string, m routerModel) string {
 			return ""
 		}
 	}
-	return u.Scheme + "://" + net.JoinHostPort(u.Hostname(), strconv.Itoa(m.port))
+	child := u.Scheme + "://" + net.JoinHostPort(u.Hostname(), strconv.Itoa(m.port))
+	if hostPort(child) == hostPort(routerBase) {
+		return ""
+	}
+	return child
 }
 
 // refreshHermes reads Hermes's llama.cpp: the router's /health and /models

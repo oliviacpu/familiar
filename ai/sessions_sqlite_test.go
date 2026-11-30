@@ -292,5 +292,16 @@ SELECT 'ready';
 		t.Error("a database made")
 	} else if _, statErr := os.Stat(filepath.Join(dir, "missing.db")); statErr == nil {
 		t.Error("a database made")
+	} else if err.Error() != "missing.db: unable to open" {
+		// Published as the harness's error: sqlite3's own message names the whole path, home folder and all.
+		t.Errorf("error %q", err)
+	}
+	junk := filepath.Join(dir, "junk.db")
+	if err := os.WriteFile(junk, []byte(strings.Repeat("not a database ", 100)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := querySQLite(context.Background(), bin, junk, "SELECT 1 FROM sessions"); err == nil || strings.Contains(err.Error(), dir) ||
+		!strings.HasPrefix(err.Error(), "junk.db: ") {
+		t.Errorf("error %v", err)
 	}
 }

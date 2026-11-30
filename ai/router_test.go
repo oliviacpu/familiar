@@ -247,3 +247,57 @@ func TestRouterShape(t *testing.T) {
 		t.Errorf("logs: %v", *logs)
 	}
 }
+
+// A port where the router is expected that answers /router/state like
+// something else (swap.py would load a model for it) is asked once, and never
+// again for as long as Familiar runs: neither as a candidate, nor once the
+// router there has started answering like something else.
+func TestRouterPortAskedNothingMoreOnceItIsSomethingElse(t *testing.T) {
+	clk := newClock()
+	ctx := context.Background()
+	swap := newFakeSwap(t, clk)
+	c, logs := testCollector(t, clk, nil, []EngineConfig{{Name: "router", Kind: KindRouter, URL: swap.srv.URL}})
+	c.Once(ctx)
+	for range 5 {
+		clk.add(61 * time.Second)
+		c.probe(ctx)
+	}
+	if got := swap.seen(); !slices.Equal(got, []string{"/router/state"}) {
+		t.Errorf("swap.py on the router's port was asked %v", got)
+	}
+	if len(*logs) != 1 || !strings.Contains((*logs)[0], "leaving it alone") {
+		t.Errorf("logs: %v", *logs)
+	}
+
+	r := newFakeRouter(t, clk, map[string]string{"mac": "http://localhost:11434"})
+	c, logs = testCollector(t, clk, nil, []EngineConfig{{Name: "router", Kind: KindRouter, URL: r.srv.URL}})
+	c.Once(ctx)
+	if len(c.engines) != 1 {
+		t.Fatalf("the router wasn't found: %v", *logs)
+	}
+	rt := c.engines[0]
+	r.set(func(f *fakeRouter) { f.status = 503 })
+	for range 5 {
+		clk.add(routerIdle)
+		c.refresh(ctx, rt, nil)
+	}
+	r.mu.Lock()
+	asked := len(r.paths)
+	r.mu.Unlock()
+	if asked != 3 { // found, read, and the read that answered 503
+		t.Errorf("asked %d times, want 3", asked)
+	}
+	s := c.Snapshot()
+	if s.Router == nil || s.Router.State != StateOff || !strings.Contains(s.Router.Note, "doesn't answer like") {
+		t.Errorf("router: %+v", s.Router)
+	}
+	n := 0
+	for _, l := range *logs {
+		if strings.Contains(l, "asking it nothing else") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("logs: %v", *logs)
+	}
+}

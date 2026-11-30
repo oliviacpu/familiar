@@ -139,7 +139,7 @@ familiar also reports this computer's local model servers: what's loaded, how fu
 
 A front is asked `/swap` on every read and `/stats` every 5 seconds. Only while it has a model loaded is it asked anything else: `/health` every 5 seconds, which names the server behind it, and what that server reports: PolyStrata's `/metrics`, `/slots` and `/props`, llama-server's `/props`, `/slots` and `/metrics`, or the MLX server's `/slots`. If the model unloads in between, the front answers those itself and loads nothing.
 
-**Discovery.** Besides the servers in `ai_engines`, familiar looks on fixed ports on this computer, never a scan: Ollama on 11434, the fronts on 11435 (rgb's) and 18441 (the Mac's), and on a Mac the router on 11430. Hermes's llama.cpp changes ports, so it's found from `base_url` in `~/.hermes/runtimes/llamacpp/server.json`, which must name this computer. The first request to a port is `GET /v1/models` (to the router, `/router/state`), and nothing else is asked until the answer has the shape of the kind expected. A port that answers like something else is logged once and left alone. Empty ports are tried again every minute. A model Hermes has loaded runs in a server of its own, whose port comes from `/models` and must be on this computer.
+**Discovery.** Besides the servers in `ai_engines`, familiar looks on fixed ports on this computer, never a scan: Ollama on 11434, the fronts on 11435 (rgb's) and 18441 (the Mac's), and on a Mac the router on 11430. Hermes's llama.cpp changes ports, so it's found from `base_url` in `~/.hermes/runtimes/llamacpp/server.json`, which must name this computer. The first request to a port is `GET /v1/models` (to the router, `/router/state`), and nothing else is asked until the answer has the shape of the kind expected. A port that answers like something else is logged once and asked only `/v1/models` again, once a minute; where the router was expected, it's asked nothing ever again, since `/router/state` is a path swap.py would load a model for (no path is safe on both). Empty ports are tried again every minute. A model Hermes has loaded runs in a server of its own, whose port comes from `/models` and must be on this computer.
 
 **Sensors.** Each server is `ai_<name>`: `ai_ollama`, `ai_front`, `ai_hermes`, or a configured server's own name. It gets only the sensors its kind can fill:
 
@@ -169,7 +169,7 @@ Names and icons never change with the state, and nothing is made per model or pe
 **Conversations** are read on a Mac every 15 seconds, from each harness's own store:
 
 - **Hermes** (`~/.hermes/state.db`) and **OpenCode** (`~/.local/share/opencode/opencode.db`): with macOS's `sqlite3 -readonly`, through a read-only address, with fixed `SELECT`s that return only numbers, ids, model names, the server's address and the folder's name. Message text never leaves SQLite. Their windows come from Hermes's `config.yaml` (of which only `context_length`, `api`, `base_url` and `default` are kept) and `context_length_cache.yaml`, and from OpenCode's `opencode.json` (only `baseURL` and `limit.context`).
-- **claude-local** (`~/.claude-local/projects/`): the conversation files changed in the last 12 hours, each read from where the last read stopped. Each line is decoded into ids, times, the model, the stop reason, token counts and compaction sizes, and nothing else. The window is `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in `~/.claude-local/settings.json`.
+- **claude-local** (`~/.claude-local/projects/`): the conversation files changed in the last 12 hours, each read from where the last read stopped. Each line is decoded into ids, times, the model, the stop reason, token counts, compaction sizes and the working folder (of which only its name is kept), and nothing else. The window is `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in `~/.claude-local/settings.json`.
 
 **Settings**, in `config.json` or as variables:
 
@@ -186,7 +186,7 @@ A wrong `ai_engines` entry turns off only that server: familiar logs why (withou
 
 `familiar ai` prints the snapshot once and sends nothing; it needs no setup. `--watch` prints it every 2 seconds, and `--sessions` prints the conversations instead (every 15 seconds with `--watch`). `familiar once` prints the snapshot after the reading. The menu has one AI line, for the busiest server: "AI: Qwen3.6 decode 42 tok/s · 31% of 131K".
 
-**Privacy.** familiar keeps, logs and sends metadata only: counts, sizes, times, ids, model names, addresses and folder names. No prompt or reply text, and no conversation titles (they're written from prompts). Hermes's server key is read from its `server.json` only when that server answers 401, is kept in memory, goes only to Hermes's server and the model server it started on this computer, and is never logged.
+**Privacy.** familiar keeps, logs and sends metadata only: counts, sizes, times, ids, model names, addresses and folder names (a folder's name, never its path). No prompt or reply text, and no conversation titles (they're written from prompts). The errors it publishes name a file, never its path. Hermes's server key is read from its `server.json` only when that server answers 401, is kept in memory, goes only to a server of Hermes's that has answered 401 (its own, and the model server it started on this computer), and is never logged.
 
 ## Container
 
