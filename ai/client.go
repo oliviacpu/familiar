@@ -2,12 +2,15 @@ package ai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -55,6 +58,7 @@ type client struct {
 	kind string
 	base url.URL // scheme and host, nothing else
 	http *http.Client
+	auth *keyFile // Hermes's: sent once a server has answered 401, never otherwise
 }
 
 func newClient(kind, raw string) (*client, error) {
@@ -98,32 +102,109 @@ func checkURL(raw string) (*url.URL, error) {
 }
 
 // get asks for one allowed path. A status other than 200 isn't an error: a
-// 503 says a front holds no model. The answer is cut off past maxBody.
+// 503 says a front holds no model. The answer is cut off past maxBody. With
+// a key file, a 401 reads the key (or reads it again, if the file changed)
+// and asks once more with it.
 func (c *client) get(ctx context.Context, path, accept string) (int, []byte, error) {
 	if !allowed[c.kind][path] {
 		return 0, nil, fmt.Errorf("%s %s: %w", c.kind, path, errNotAllowed)
 	}
+	status, data, sent, err := c.do(ctx, path, accept)
+	if err == nil && status == http.StatusUnauthorized && c.auth != nil {
+		if key := c.auth.reload(); key != "" && key != sent {
+			status, data, _, err = c.do(ctx, path, accept)
+		}
+	}
+	if err != nil && c.auth != nil {
+		err = errors.New(c.auth.scrub(err.Error()))
+	}
+	return status, data, err
+}
+
+// do sends one GET, and says which key went with it.
+func (c *client) do(ctx context.Context, path, accept string) (int, []byte, string, error) {
 	u := c.base
 	u.Path = path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, "", err
 	}
 	if accept == "" {
 		accept = "application/json"
 	}
 	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", "familiar")
+	key := ""
+	if c.auth != nil {
+		if key = c.auth.current(); key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, key, err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err == nil && len(data) > maxBody {
 		err = errors.New("answer too large")
 	}
-	return resp.StatusCode, data, err
+	return resp.StatusCode, data, key, err
+}
+
+// keyFile is a bearer key kept in a JSON file's api_key (Hermes's
+// server.json). It's read only once a server has answered 401, and again only
+// when the file has changed since. It's never logged, and taken out of any
+// error text.
+type keyFile struct {
+	path string
+
+	mu    sync.Mutex
+	key   string
+	mtime time.Time
+	read  bool
+}
+
+func (k *keyFile) current() string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.key
+}
+
+// reload reads the key if it hasn't been, or if the file changed since, and
+// returns it.
+func (k *keyFile) reload() string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	st, err := os.Stat(k.path)
+	if err != nil {
+		return k.key
+	}
+	if k.read && st.ModTime().Equal(k.mtime) {
+		return k.key
+	}
+	k.read, k.mtime = true, st.ModTime()
+	data, err := os.ReadFile(k.path)
+	if err != nil || len(data) > 1<<20 {
+		return k.key
+	}
+	var f struct {
+		APIKey string `json:"api_key"`
+	}
+	if json.Unmarshal(data, &f) == nil {
+		k.key = strings.TrimSpace(f.APIKey)
+	}
+	return k.key
+}
+
+// scrub takes the key out of a message.
+func (k *keyFile) scrub(s string) string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if len(k.key) < 4 {
+		return s
+	}
+	return strings.ReplaceAll(s, k.key, "…")
 }
 
 func (c *client) url() string { return c.base.String() }

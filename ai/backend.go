@@ -287,8 +287,8 @@ func (c *Collector) refreshLlama(ctx context.Context, e *engine, now time.Time, 
 		return c.idle, nil
 	}
 	v.State = StateIdle
-	if len(e.ids) > 0 {
-		v.Model = e.ids[0]
+	if len(e.list.ids) > 0 {
+		v.Model = e.list.ids[0]
 	}
 	st := &e.llama
 	if st.props == nil || now.Sub(st.propsAt) >= slowEvery {
@@ -344,6 +344,9 @@ func (c *Collector) applyLlama(e *engine, v *Engine, r llamaRead, model string) 
 	v.Context = contextOf(window, used)
 	if model != "" {
 		m := Model{ID: model, Loaded: true, Context: window}
+		if n, ok := e.list.train[model]; ok {
+			m.Train = &n
+		}
 		if r.props != nil {
 			m.File, m.SizeBytes = c.modelFile(e, r.props.modelPath)
 		}

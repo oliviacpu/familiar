@@ -1,19 +1,28 @@
 package ai
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
 	"net/url"
+	"runtime"
 	"strings"
 )
 
 // loopback is where Familiar looks for engines nobody configured: fixed
-// ports on this machine, never a scan.
+// ports on this machine, never a scan. Hermes's llama.cpp moves between
+// ports, so it's found from its server.json instead (hermes.go).
 var loopback = []EngineConfig{
 	{Name: "ollama", Kind: KindOllama, URL: "http://127.0.0.1:11434"},
 	{Name: "front", Kind: KindSwap, URL: "http://127.0.0.1:11435"}, // rgb's
 	{Name: "front", Kind: KindSwap, URL: "http://127.0.0.1:18441"}, // the Mac's
+}
+
+func init() {
+	if runtime.GOOS == "darwin" { // LocalAI's router runs on the Mac
+		loopback = append(loopback, EngineConfig{Name: "router", Kind: KindRouter, URL: "http://127.0.0.1:11430"})
+	}
 }
 
 // shapeOf says which kind of server a /v1/models answer came from, by what
@@ -57,23 +66,56 @@ func shapeOf(body []byte) string {
 	}
 }
 
-// modelIDs lists the ids in a /v1/models answer.
-func modelIDs(body []byte) []string {
+// listing is what a /v1/models answer says: the model ids, and the window
+// each was trained for where llama-server gives it (meta.n_ctx_train).
+type listing struct {
+	ids   []string
+	train map[string]int
+}
+
+func modelIDs(body []byte) listing {
 	var l struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID   string `json:"id"`
+			Meta *struct {
+				NCtxTrain *float64 `json:"n_ctx_train"`
+			} `json:"meta"`
 		} `json:"data"`
 	}
+	var out listing
 	if json.Unmarshal(body, &l) != nil {
-		return nil
+		return out
 	}
-	var ids []string
 	for _, d := range l.Data {
-		if d.ID != "" {
-			ids = append(ids, d.ID)
+		if d.ID == "" {
+			continue
+		}
+		out.ids = append(out.ids, d.ID)
+		if d.Meta != nil {
+			if n := intp(d.Meta.NCtxTrain); n != nil && *n > 0 {
+				if out.train == nil {
+					out.train = map[string]int{}
+				}
+				out.train[d.ID] = *n
+			}
 		}
 	}
-	return ids
+	return out
+}
+
+// isRouterState is whether an answer is LocalAI's router's /router/state:
+// an object whose hosts, live and recent are lists.
+func isRouterState(body []byte) bool {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(body, &m) != nil {
+		return false
+	}
+	for _, k := range []string{"hosts", "live", "recent"} {
+		if v := bytes.TrimSpace(m[k]); len(v) == 0 || v[0] != '[' {
+			return false
+		}
+	}
+	return true
 }
 
 type verdict int
@@ -85,44 +127,59 @@ const (
 )
 
 // verify checks that a server is the kind expected before anything else is
-// sent to it. The first request is always GET /v1/models, which every kind
+// sent to it. The first request is GET /v1/models, which every model server
 // answers without loading anything; only a matching answer lets other paths
 // through. Ollama's list looks like any OpenAI server's, so it must also
 // answer /api/version, which is only asked once the list has shown it isn't
-// swap.py (whose entries carry `loaded`).
-func verify(ctx context.Context, cl *client) (verdict, []string) {
+// swap.py (whose entries carry `loaded`). Hermes's llama.cpp answers 401
+// without its key; the client reads the key then and asks again. The Mac's
+// router forwards /v1/models as a model call, so it's asked only for
+// /router/state.
+func verify(ctx context.Context, cl *client) (verdict, listing) {
+	if cl.kind == KindRouter {
+		status, body, err := cl.get(ctx, "/router/state", "")
+		switch {
+		case err != nil:
+			return unreachable, listing{}
+		case status != 200 || !isRouterState(body):
+			return mismatched, listing{}
+		}
+		return verified, listing{}
+	}
 	status, body, err := cl.get(ctx, "/v1/models", "")
 	if err != nil {
-		return unreachable, nil
+		return unreachable, listing{}
 	}
 	if status != 200 || shapeOf(body) != cl.kind {
-		return mismatched, nil
+		return mismatched, listing{}
 	}
-	ids := modelIDs(body)
+	l := modelIDs(body)
 	if cl.kind == KindOllama {
 		status, body, err := cl.get(ctx, "/api/version", "")
 		if err != nil {
-			return unreachable, nil
+			return unreachable, listing{}
 		}
 		var v struct {
 			Version string `json:"version"`
 		}
 		if status != 200 || json.Unmarshal(body, &v) != nil || v.Version == "" {
-			return mismatched, nil
+			return mismatched, listing{}
 		}
 	}
-	return verified, ids
+	return verified, l
 }
 
-// hostPort is an address's host and port, with localhost as 127.0.0.1, for
-// telling whether a configured engine is one of the loopback candidates.
+// hostPort is an address's host and port, with every loopback name
+// (localhost, 127.0.0.1, [::1]) as 127.0.0.1: for telling whether a
+// configured engine is one of the loopback candidates, and which engine a
+// router host is.
 func hostPort(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return raw
 	}
 	host, port := strings.ToLower(u.Hostname()), u.Port()
-	if host == "localhost" {
+	if isLoopback(raw) {
 		host = "127.0.0.1"
 	}
 	if port == "" {
@@ -141,7 +198,7 @@ func isLoopback(raw string) bool {
 	if err != nil {
 		return false
 	}
-	h := u.Hostname()
+	h := strings.ToLower(u.Hostname())
 	if h == "localhost" {
 		return true
 	}

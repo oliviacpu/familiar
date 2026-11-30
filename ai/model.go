@@ -42,6 +42,7 @@ type Engine struct {
 	History []Sample   `json:"history,omitempty"` // oldest first
 	Note    string     `json:"note,omitempty"`
 	SeenAt  *time.Time `json:"seen_at,omitempty"` // when it last answered
+	Routed  bool       `json:"routed,omitempty"`  // the Mac's router sends calls here, and says when one runs
 }
 
 // Model is one model a server can run.
@@ -52,7 +53,8 @@ type Model struct {
 	File      string     `json:"file,omitempty"` // the weights' file name
 	SizeBytes *int64     `json:"size_bytes,omitempty"`
 	VRAMBytes *int64     `json:"vram_bytes,omitempty"`
-	Context   *int       `json:"context,omitempty"` // its window, when loaded
+	Context   *int       `json:"context,omitempty"`       // its window, when loaded
+	Train     *int       `json:"context_train,omitempty"` // the window it was trained for
 	Family    string     `json:"family,omitempty"`
 	Params    string     `json:"params,omitempty"`
 	Quant     string     `json:"quant,omitempty"`
@@ -175,8 +177,27 @@ type LiveUpdate struct {
 	Ended  *Request  `json:"ended,omitempty"`
 }
 
-// Router is LocalAI's router on the Mac.
+// Router is LocalAI's router on the Mac: the model calls it carries, to
+// this Mac's servers and to other machines'.
 type Router struct {
-	URL   string `json:"url"`
-	State string `json:"state"`
+	URL       string       `json:"url"`
+	State     string       `json:"state"`           // off, idle or busy
+	Live      int          `json:"live"`            // calls in flight
+	Calls     *int64       `json:"calls,omitempty"` // since it started (its newest call's number)
+	Fallbacks int64        `json:"fallbacks"`       // calls sent to another host, since Familiar started
+	Errors    int64        `json:"errors"`          // calls that failed, since Familiar started
+	HostsDown int          `json:"hosts_down"`
+	Hosts     []RouterHost `json:"hosts,omitempty"`
+	TTFT      *float64     `json:"ttft_s,omitempty"` // the newest call's time to its first token
+	Note      string       `json:"note,omitempty"`
+	SeenAt    *time.Time   `json:"seen_at,omitempty"`
+}
+
+// RouterHost is one server the router sends calls to.
+type RouterHost struct {
+	Key       string     `json:"key"`
+	Origin    string     `json:"origin"`
+	Down      bool       `json:"down"`
+	DownSince *time.Time `json:"down_since,omitempty"`
+	Error     string     `json:"error,omitempty"` // why, while it's down
 }
