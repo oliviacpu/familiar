@@ -139,6 +139,11 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 	router := newFakeRouter(t, clk, map[string]string{"mac": "http://localhost:" + ollamaPort, "rgb": "http://rgb.example.ts.net:11435",
 		"mac-llama": hermes.srv.URL, "mac-mlx": "http://127.0.0.1:" + macPort})
 	routerAtSwap := newFakeRouter(t, clk, nil) // the router where swap.py is expected: asked only /v1/models
+	// swap.py where the router is expected. No path is safe on both: the router
+	// forwards anything but /router/state as a model call, and swap.py loads its
+	// default model for /router/state. So the first contact asks /router/state,
+	// and once it answers like something else, it's asked nothing ever again.
+	swapAtRouter := newFakeSwap(t, clk)
 	c, _ := testCollector(t, clk,
 		[]EngineConfig{{Name: "hermes", Kind: KindLlama, URL: swapAsLlama.srv.URL}, {Name: "mine", Kind: KindOllama, URL: swapAsOllama.srv.URL}},
 		[]EngineConfig{
@@ -148,6 +153,7 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 			{Name: "front", Kind: KindSwap, URL: routerAtSwap.srv.URL},
 			{Name: "front", Kind: KindSwap, URL: rgb.srv.URL},
 			{Name: "front", Kind: KindSwap, URL: mac.srv.URL},
+			{Name: "router", Kind: KindRouter, URL: swapAtRouter.srv.URL},
 			{Name: "router", Kind: KindRouter, URL: router.srv.URL},
 		})
 	c.hermes = &hermesCand{path: hermesFile}
@@ -185,6 +191,9 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 			t.Fatalf("cycle %d: %+v", i, s)
 		}
 	}
+	if got := swapAtRouter.seen(); !slices.Equal(got, []string{"/router/state"}) {
+		t.Errorf("swap.py where the router is expected was asked %v over 50 cycles, want /router/state once", got)
+	}
 
 	// And the real loop, on its own timers, while the fronts change under it.
 	for _, f := range fronts {
@@ -194,6 +203,7 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 		{Name: "ollama", Kind: KindOllama, URL: swapAtOllama.srv.URL},
 		{Name: "front", Kind: KindSwap, URL: rgb.srv.URL},
 		{Name: "front", Kind: KindSwap, URL: mac.srv.URL},
+		{Name: "router", Kind: KindRouter, URL: swapAtRouter.srv.URL},
 		{Name: "router", Kind: KindRouter, URL: router.srv.URL},
 	})
 	r.hermes = &hermesCand{path: hermesFile}
@@ -224,6 +234,14 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 		if got := f.seen(); slices.ContainsFunc(got, func(p string) bool { return p != "/v1/models" }) {
 			t.Errorf("a server that isn't what was expected was asked %v", dedupe(got))
 		}
+	}
+	// Two collectors, one first contact each; the 50 cycles and the live loop's
+	// dozen re-probes asked it nothing more.
+	if got := swapAtRouter.seen(); !slices.Equal(got, []string{"/router/state", "/router/state"}) {
+		t.Errorf("swap.py where the router is expected was asked %v, want /router/state once per collector", got)
+	}
+	if loads, nonGET, queries := swapAtRouter.violations(); len(loads) > 2 || len(nonGET)+len(queries) > 0 {
+		t.Errorf("swap.py where the router is expected: %d loads %v, non-GET %v, queries %v", len(loads), loads, nonGET, queries)
 	}
 	for name, h := range map[string]*fakeHermes{"Hermes's router": hermes, "Hermes's router, started again": hermes2} {
 		if loads := h.violations(); len(loads) > 0 {

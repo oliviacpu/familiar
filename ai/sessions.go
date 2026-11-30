@@ -173,10 +173,15 @@ func (r *sessionReader) read(ctx context.Context, now time.Time) *Sessions {
 		ss = recent(ss, now)
 		h := summarize(src.name, ss)
 		if err != nil {
-			h.Error = err.Error()
-			if r.logged[src.name] != h.Error {
-				r.logf("ai: %s's sessions: %v", src.name, err)
-				r.logged[src.name] = h.Error
+			h.Error = err.Error() // published: no paths
+			detail := h.Error
+			var se *sqliteError
+			if errors.As(err, &se) {
+				detail = se.detail // the log on this computer may name them
+			}
+			if r.logged[src.name] != detail {
+				r.logf("ai: %s's sessions: %s", src.name, detail)
+				r.logged[src.name] = detail
 			}
 		} else {
 			delete(r.logged, src.name)
@@ -248,8 +253,9 @@ func withContext(used, window *int) *Context {
 // querySQLite runs one fixed SELECT with the sqlite3 program, read-only: the
 // -readonly flag and a mode=ro address, so it can neither change a database
 // nor make one, waiting up to a second while a harness is writing. -init
-// keeps a ~/.sqliterc from changing what it prints. Its errors are the
-// first line sqlite3 printed, which names the query's fault, never a row.
+// keeps a ~/.sqliterc from changing what it prints. Its errors say what went
+// wrong in a few fixed words (sqliteError): sqlite3's own first line, which
+// names the query's fault and never a row, also names the database's path.
 func querySQLite(ctx context.Context, bin, db, query string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, sqliteTimeout)
 	defer cancel()
@@ -266,11 +272,39 @@ func querySQLite(ctx context.Context, bin, db, query string) ([]byte, error) {
 		if msg == "" {
 			msg = err.Error()
 		}
-		return nil, fmt.Errorf("%s: %s", name, clip(msg, 160))
+		return nil, &sqliteError{public: name + ": " + sqliteProblem(msg), detail: name + ": " + clip(msg, 160)}
 	case out.over:
 		return nil, fmt.Errorf("%s: sqlite3's answer is too large", name)
 	}
 	return out.Bytes(), nil
+}
+
+// sqliteError is a query that failed: what's published (public), and
+// sqlite3's own first line (detail), which names the database's path, for
+// this computer's log alone.
+type sqliteError struct{ public, detail string }
+
+func (e *sqliteError) Error() string { return e.public }
+
+// sqliteProblem is what sqlite3 said went wrong, in a few fixed words.
+func sqliteProblem(msg string) string {
+	m := strings.ToLower(msg)
+	for _, p := range []struct{ has, says string }{
+		{"unable to open", "unable to open"},
+		{"locked", "database is locked"},
+		{"busy", "database is busy"},
+		{"not a database", "not a database"},
+		{"malformed", "database is malformed"},
+		{"no such table", "not the tables expected"},
+		{"no such column", "not the columns expected"},
+		{"readonly", "read-only"},
+		{"read-only", "read-only"},
+	} {
+		if strings.Contains(m, p.has) {
+			return p.says
+		}
+	}
+	return "sqlite3 failed"
 }
 
 // sqliteURI is a read-only file: address for a database path.

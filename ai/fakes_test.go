@@ -414,10 +414,14 @@ func (f *fakeHermes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := r.Method + " " + r.URL.RequestURI()
-	keyed := r.Header.Get("Authorization") == "Bearer "+f.key
-	if keyed {
+	auth := r.Header.Get("Authorization")
+	keyed := auth == "Bearer "+f.key
+	switch {
+	case keyed:
 		f.reqs = append(f.reqs, req+" +key")
-	} else {
+	case auth != "":
+		f.reqs = append(f.reqs, req+" +another key")
+	default:
 		f.reqs = append(f.reqs, req)
 	}
 	named := false
@@ -477,6 +481,7 @@ type fakeChild struct {
 	prom  string
 	bad   []string
 	paths []string
+	keyed int // requests that carried a key
 }
 
 func newFakeChild(t *testing.T) *fakeChild {
@@ -498,6 +503,9 @@ func (f *fakeChild) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.paths = append(f.paths, r.URL.Path)
+	if r.Header.Get("Authorization") != "" {
+		f.keyed++
+	}
 	if r.Method != http.MethodGet || r.URL.RawQuery != "" {
 		f.bad = append(f.bad, r.Method+" "+r.URL.RequestURI())
 		w.WriteHeader(400)
@@ -536,6 +544,7 @@ type fakeRouter struct {
 	live   []map[string]any
 	recent []map[string]any // oldest first; served newest first, as the router does
 	down   bool
+	status int // answer /router/state with this status and an error instead
 	calls  []string
 	paths  []string
 }
@@ -571,6 +580,10 @@ func (f *fakeRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || r.URL.RequestURI() != "/router/state" {
 		f.calls = append(f.calls, r.Method+" "+r.URL.RequestURI())
 		reply(w, 502, map[string]any{"error": map[string]any{"type": "router_error"}})
+		return
+	}
+	if f.status != 0 {
+		reply(w, f.status, map[string]any{"error": "fake"})
 		return
 	}
 	recent := []any{}

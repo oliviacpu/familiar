@@ -88,13 +88,14 @@ type Collector struct {
 	routerIdle time.Duration
 	hermes     *hermesCand
 
-	mu      sync.Mutex
-	engines []*engine // the router too, which the snapshot shows apart
-	cands   []*candidate
-	views   map[*engine]Engine
-	ready   bool
-	router  *Router // the router's last read
-	routed  *routed // and the calls in it, for the engines it sends them to
+	mu        sync.Mutex
+	engines   []*engine // the router too, which the snapshot shows apart
+	cands     []*candidate
+	views     map[*engine]Engine
+	ready     bool
+	router    *Router         // the router's last read
+	routed    *routed         // and the calls in it, for the engines it sends them to
+	notRouter map[string]bool // host:ports where /router/state was answered by something else: never asked again
 
 	sess     *sessionReader // nil when the harnesses' conversations aren't read
 	sessions *Sessions      // their last read
@@ -152,7 +153,7 @@ func (c *Collector) newEngine(ec EngineConfig, cl *client) *engine {
 // so is a second engine with a name or address already taken.
 func New(cfg Config) *Collector {
 	c := &Collector{cfg: cfg, now: time.Now, logf: cfg.Logf, poll: cfg.Poll, idle: idleEvery, reprobe: reprobeEvery,
-		routerIdle: routerIdle, views: map[*engine]Engine{}}
+		routerIdle: routerIdle, views: map[*engine]Engine{}, notRouter: map[string]bool{}}
 	if c.logf == nil {
 		c.logf = log.Printf
 	}
@@ -307,11 +308,12 @@ func (c *Collector) pass(ctx context.Context, onLive func(LiveUpdate)) map[*engi
 
 // probe tries the loopback candidates that are due, and adds those that turn
 // out to be the kind expected. One that's something else is logged once and
-// asked nothing but /v1/models again.
+// asked nothing but /v1/models again; where the router was expected, it's
+// asked nothing ever again (markNotRouter).
 func (c *Collector) probe(ctx context.Context) []*engine {
 	var found []*engine
 	for _, cand := range c.cands {
-		if cand.found || c.now().Before(cand.next) {
+		if cand.found || c.now().Before(cand.next) || c.isNotRouter(cand.cfg) {
 			continue
 		}
 		cand.next = c.now().Add(c.reprobe * 9 / 10) // due by the next tick, whatever the timer's jitter
@@ -325,6 +327,7 @@ func (c *Collector) probe(ctx context.Context) []*engine {
 			cand.logged = false
 			continue
 		case mismatched:
+			c.markNotRouter(cand.cfg)
 			if !cand.logged {
 				c.logf("ai: %s doesn't answer like %s; leaving it alone", cand.cfg.URL, cand.cfg.Kind)
 				cand.logged = true
@@ -352,6 +355,27 @@ func (c *Collector) probe(ctx context.Context) []*engine {
 		found = append(found, e)
 	}
 	return found
+}
+
+// markNotRouter remembers a port where the router was expected and something
+// else answered /router/state: swap.py would load a model for it, so it's
+// never asked again while Familiar runs.
+func (c *Collector) markNotRouter(ec EngineConfig) {
+	if ec.Kind != KindRouter {
+		return
+	}
+	c.mu.Lock()
+	c.notRouter[hostPort(ec.URL)] = true
+	c.mu.Unlock()
+}
+
+func (c *Collector) isNotRouter(ec EngineConfig) bool {
+	if ec.Kind != KindRouter {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.notRouter[hostPort(ec.URL)]
 }
 
 var errUnexpected = errors.New("unexpected answer")
@@ -386,12 +410,12 @@ func (c *Collector) refresh(ctx context.Context, e *engine, onLive func(LiveUpda
 			return c.idle
 		case mismatched:
 			if !e.logged {
-				c.logf("ai: %s (%s) doesn't answer like %s; asking it nothing else", e.cfg.Name, e.cfg.URL, e.cfg.Kind)
+				c.logf("ai: %s (%s) doesn't answer like %s; asking it only /v1/models, once a minute", e.cfg.Name, e.cfg.URL, e.cfg.Kind)
 				e.logged = true
 			}
 			v.Note = "doesn't answer like " + e.cfg.Kind
 			c.offline(e, &v, now)
-			return c.idle
+			return c.reprobe
 		}
 	}
 	next := c.idle

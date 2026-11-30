@@ -249,12 +249,16 @@ type claudeLog struct {
 	t    *testing.T
 	path string
 	at   time.Time
+	cwd  string // the folder claude-local ran in, on each line that has one
 }
 
 func (l *claudeLog) line(v map[string]any) string {
 	l.at = l.at.Add(time.Second)
 	if _, ok := v["timestamp"]; !ok {
 		v["timestamp"] = l.at.Format(time.RFC3339Nano)
+	}
+	if _, ok := v["cwd"]; !ok && l.cwd != "" {
+		v["cwd"] = l.cwd
 	}
 	out, err := json.Marshal(v)
 	if err != nil {
@@ -328,7 +332,7 @@ func TestClaudeTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	l := &claudeLog{t: t, path: filepath.Join(proj, "s1.jsonl"), at: now.Add(-10 * time.Minute)}
+	l := &claudeLog{t: t, path: filepath.Join(proj, "s1.jsonl"), at: now.Add(-10 * time.Minute), cwd: "/Users/olivia/Source/record-crate"}
 	tail := newClaudeTail(root)
 	window := ptr(65536)
 	read := func() Session {
@@ -343,7 +347,7 @@ func TestClaudeTail(t *testing.T) {
 	l.append(l.user() + l.noise() + l.reply("msg_1", "tool_use", 1000, 500, 0, 40, false) + l.tool())
 	s := read()
 	if s.Calls != 1 || s.Turns != 0 || s.Tokens != (SessionTokens{In: 1000, CacheWrite: 500, Out: 40}) || s.Model != "qwen3.6:35b-mlx" ||
-		s.Project != "-Users-olivia-Source-record-crate" || s.Origin != "127.0.0.1:11430" || s.Subagent ||
+		s.Project != "record-crate" || s.Origin != "127.0.0.1:11430" || s.Subagent ||
 		*s.Context.Used != 1500 || *s.Context.Fill != 2.3 || s.Last.Finish != "tool_use" {
 		t.Fatalf("first read: %+v %+v %+v", s, s.Context, s.Last)
 	}
@@ -391,8 +395,12 @@ func TestClaudeTail(t *testing.T) {
 	sub.append(sub.reply("msg_s1", "end_turn", 5000, 0, 0, 100, true))
 	ss, _ := tail.read(now, window, "")
 	a := onlySession(t, ss, "agent-a1b2")
-	if !a.Subagent || a.Parent != "s1" || a.Calls != 1 || *a.Context.Used != 5000 {
+	if !a.Subagent || a.Parent != "s1" || a.Calls != 1 || *a.Context.Used != 5000 || a.Project != "" {
 		t.Errorf("subagent: %+v", a)
+	}
+	// The folder's name only: never the whole path, which names the home folder.
+	if out := fmt.Sprint(ss); strings.Contains(out, "Users-olivia") || strings.Contains(out, "/Users/") {
+		t.Errorf("a home path published: %s", out)
 	}
 	if s := onlySession(t, ss, "s1"); s.Calls != 4 {
 		t.Errorf("the subagent counted in its conversation: %+v", s)
