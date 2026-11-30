@@ -666,3 +666,14 @@ func TestSessionsOffElsewhere(t *testing.T) {
 		t.Errorf("sessions on: %v, stores here: %v", c.SessionsOn(), ok)
 	}
 }
+
+func TestHomeAlias(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "olivia")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows's
+	for in, want := range map[string]string{"olivia": "~", "record-crate": "record-crate", "": ""} {
+		if got := homeAlias(in); got != want {
+			t.Errorf("homeAlias(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
