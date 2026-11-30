@@ -23,7 +23,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -237,19 +236,6 @@ func summarize(name string, ss []Session) Harness {
 	return h
 }
 
-// withContext is a session's context: tokens used as of its last call, and
-// its window where the harness's settings say.
-func withContext(used, window *int) *Context {
-	if used == nil && window == nil {
-		return nil
-	}
-	c := &Context{Used: used, Window: window}
-	if used != nil && window != nil && *window > 0 {
-		c.Fill = fin(round(float64(*used)/float64(*window)*100, 1))
-	}
-	return c
-}
-
 // querySQLite runs one fixed SELECT with the sqlite3 program, read-only: the
 // -readonly flag and a mode=ro address, so it can neither change a database
 // nor make one, waiting up to a second while a harness is writing. -init
@@ -442,9 +428,9 @@ func parseHermes(out []byte, windows hermesWindows) ([]Session, error) {
 			s.Compacted = &Compaction{At: unixSecs(r.CompactedAt)}
 		}
 		used := intp(r.LastPrompt)
-		s.Context = withContext(used, windows.window(r.Model, r.BaseURL))
+		s.Context = contextOf(windows.window(r.Model, r.BaseURL), used)
 		if used != nil || r.LastEnd != nil {
-			s.Last = &Call{Start: unixSecs(r.LastStart), End: unixSecs(r.LastEnd), Prompt: used, Output: intp(r.LastOutput), Finish: sessionFinish(r.LastFinish)}
+			s.Last = &Call{Start: unixSecs(r.LastStart), End: unixSecs(r.LastEnd), Prompt: used, Output: intp(r.LastOutput), Finish: finish(r.LastFinish)}
 		}
 		ss = append(ss, s)
 	}
@@ -754,10 +740,10 @@ func parseOpenCode(out []byte, providers map[string]openCodeProvider) ([]Session
 			n := int(*r.LastIn + val(r.LastCacheRead) + val(r.LastCacheWrite))
 			used = &n
 		}
-		s.Context = withContext(used, p.window(model))
+		s.Context = contextOf(p.window(model), used)
 		if r.LastEnd != nil {
 			s.Last = &Call{Start: unixMillis(r.LastStart), End: unixMillis(r.LastEnd), Prompt: used, Cached: intp(r.LastCacheRead),
-				Output: intp(r.LastOut), Finish: sessionFinish(r.LastFinish)}
+				Output: intp(r.LastOut), Finish: finish(r.LastFinish)}
 		}
 		ss = append(ss, s)
 	}
@@ -882,17 +868,6 @@ func origin(raw string) string {
 		return ""
 	}
 	return clip(u.Host, 128)
-}
-
-var finishName = regexp.MustCompile(`^[a-z][a-z_-]{0,31}$`)
-
-// sessionFinish is a finish reason (stop, tool_calls, tool-calls, end_turn…),
-// or "" for anything that doesn't look like one: never free text.
-func sessionFinish(s string) string {
-	if finishName.MatchString(s) {
-		return s
-	}
-	return ""
 }
 
 // clip keeps an id or name to n runes, and drops control characters.
