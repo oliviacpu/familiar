@@ -167,7 +167,8 @@ func (c *Collector) newEngine(ec EngineConfig, cl *client) *engine {
 		e.samp.onEnd = func(r *Request) {
 			// The front saw the request arrive: its effort, and its start if the
 			// sampler missed it. Its record of the same request takes the
-			// sampler's time to first token (frontState.sampledFirst).
+			// sampler's time to first token where it has none of its own
+			// (frontState.sampledFirst).
 			rows := []Request{*r}
 			f := withEffort(rows, e.front.requests, c.idle+1500*time.Millisecond, e.front.used, true)[0]
 			*r = rows[0]

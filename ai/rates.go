@@ -181,21 +181,31 @@ func (q *Request) rates() {
 // totals count since it loaded its model, so behind a front they're the
 // model loaded now's: PolyStrata's JSON totals (prompt and reused tokens,
 // and milliseconds, taken as seconds) or llama-server's Prometheus counters
-// (tokens read and written, and seconds). A front's totals span its models,
-// so only where the server behind keeps none (the MLX server, or a
-// llama-server without --metrics) do the means come from them: from its
-// timed requests, and only once there are some. With no server known behind
-// it (nothing loaded, or one loading) there's no lifetime mean. A front's
-// request and token counts stay its own (Totals), for the sensors that count
-// up across models.
+// (tokens read and written, and seconds), from the last read that gave them:
+// a read that fails never turns the means to another source. A front's
+// totals span its models, so the means come from them only behind a
+// llama-server that keeps none (it answered /metrics 404 or 501: no
+// --metrics): from the front's timed requests, and only once there are some.
+// The MLX server keeps no totals either, but mlx-lm times nothing, so the
+// front's timed requests are always other models': there's no lifetime mean
+// for it. Nor is there with no server known behind (nothing loaded, or one
+// loading). A front's request and token counts stay its own (Totals), for
+// the sensors that count up across models.
 func lifetime(v *Engine) *Totals {
 	if v.Kind != KindSwap {
 		return v.Totals
 	}
-	if v.own != nil {
+	switch v.Backend {
+	case BackendPolyStrata:
 		return v.own
+	case BackendLlama:
+		if !v.noMetrics {
+			return v.own
+		}
+	default: // the MLX server, or none known
+		return nil
 	}
-	if v.Backend == "" || v.Totals == nil || v.Totals.Timed == nil || deref64(v.Totals.Timed.Requests) <= 0 {
+	if v.Totals == nil || v.Totals.Timed == nil || deref64(v.Totals.Timed.Requests) <= 0 {
 		return nil
 	}
 	d := v.Totals.Timed

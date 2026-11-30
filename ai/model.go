@@ -45,8 +45,10 @@ type Engine struct {
 	Routed  bool       `json:"routed,omitempty"`  // the Mac's router sends calls here, and says when one runs
 
 	// own are the server's own totals behind a front, whose Totals are the
-	// front's: the lifetime means come from them (lifetime).
-	own *Totals
+	// front's: the lifetime means come from them (lifetime). noMetrics is a
+	// llama-server behind it that keeps none (no --metrics).
+	own       *Totals
+	noMetrics bool
 }
 
 // Model is one model a server can run.
