@@ -1,7 +1,6 @@
 package ai
 
 import (
-	"errors"
 	"math"
 	"strconv"
 	"time"
@@ -38,8 +37,6 @@ func rateOf(points ...point) *float64 {
 	return fin(round((b.v-a.v)/b.t.Sub(a.t).Seconds(), 1))
 }
 
-var errNotPoly = errors.New("not PolyStrata metrics")
-
 // polystrataSlot puts PolyStrata's live figures in llama-server's slot shape,
 // so one sampler reads both. Its task id is how many requests have finished
 // (one slot: it moves on when a request ends), the tokens written are
@@ -52,9 +49,9 @@ var errNotPoly = errors.New("not PolyStrata metrics")
 // 109K on 2026-11-29. So the reused prefix comes from the two totals when there
 // are both, and never runs past the prompt. Cached tokens are never counted as
 // read: a reused 55K prefix counted as read made a reading peak of 55,369 tok/s.
-func polystrataSlot(m *polyMetrics) (*slot, error) {
+func polystrataSlot(m *polyMetrics) *slot {
 	if m == nil || m.Live == nil || m.Live.State == "" {
-		return nil, errNotPoly
+		return nil
 	}
 	L := m.Live
 	busy := L.State == "reading" || L.State == "generating"
@@ -92,7 +89,7 @@ func polystrataSlot(m *polyMetrics) (*slot, error) {
 		task = fnum(m.Totals.Requests)
 	}
 	processed := math.Max(0, read-cached)
-	return &slot{ID: ptr(0.0), IDTask: &task, Busy: busy, Cache: &cached, Processed: &processed, dec: ptr(int(decoded))}, nil
+	return &slot{ID: ptr(0.0), IDTask: &task, Busy: busy, Cache: &cached, Processed: &processed, dec: ptr(int(decoded))}
 }
 
 func fnum(p *float64) float64 {

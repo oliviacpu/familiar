@@ -34,9 +34,9 @@ func polySlot(t *testing.T, body string) *slot {
 	if err := json.Unmarshal([]byte(body), &m); err != nil {
 		t.Fatal(err)
 	}
-	s, err := polystrataSlot(&m)
-	if err != nil {
-		t.Fatal(err)
+	s := polystrataSlot(&m)
+	if s == nil {
+		t.Fatal("not PolyStrata's metrics")
 	}
 	return s
 }
@@ -152,7 +152,7 @@ func TestSamplerPolyStrata(t *testing.T) {
 	if json.Unmarshal([]byte(`[{"id":0,"is_processing":false}]`), &m) == nil {
 		t.Fatal("slots read as metrics")
 	}
-	if _, err := polystrataSlot(&polyMetrics{}); err == nil {
+	if polystrataSlot(&polyMetrics{}) != nil {
 		t.Error("metrics without live taken for PolyStrata's")
 	}
 }

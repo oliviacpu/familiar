@@ -389,6 +389,8 @@ func (c *Collector) applyLlama(e *engine, v *Engine, r llamaRead, model string) 
 	v.Totals = promTotals(r.prom)
 }
 
+// contextOf is a window and the tokens in it, and how full that is: an
+// engine's, or a session's as of its last call.
 func contextOf(window, used *int) *Context {
 	if window == nil && used == nil {
 		return nil
@@ -479,10 +481,10 @@ func fileSize(path string) *int64 {
 	return &n
 }
 
-var finishWord = regexp.MustCompile(`^[a-z_]{1,16}$`)
+var finishWord = regexp.MustCompile(`^[a-z][a-z_-]{0,31}$`)
 
-// finish keeps a finish reason only when it's one short word (stop, length,
-// tool_calls…): never free text.
+// finish keeps a finish reason (stop, length, tool_calls, tool-calls,
+// end_turn…) or an effort only when it's one short word: never free text.
 func finish(s string) string {
 	if s = strings.ToLower(s); finishWord.MatchString(s) {
 		return s

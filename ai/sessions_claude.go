@@ -309,13 +309,13 @@ func (c *claudeConv) session(window *int, origin string, mtime time.Time) (Sessi
 		s.Model = l.model
 		prompt, cached, out := int(l.in+l.cacheWrite+l.cacheRead), int(l.cacheRead), int(l.out)
 		used = &prompt
-		s.Last = &Call{Start: timep(l.start), End: timep(l.end), Prompt: &prompt, Cached: &cached, Output: &out, Finish: sessionFinish(l.stop)}
+		s.Last = &Call{Start: timep(l.start), End: timep(l.end), Prompt: &prompt, Cached: &cached, Output: &out, Finish: finish(l.stop)}
 	}
 	if c.compactedLast && c.compacted != nil && c.compacted.Post != nil {
 		post := *c.compacted.Post
 		used = &post
 	}
-	s.Context = withContext(used, window)
+	s.Context = contextOf(window, used)
 	return s, true
 }
 

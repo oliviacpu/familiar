@@ -255,7 +255,7 @@ func (c *Collector) readBackend(ctx context.Context, e *engine, now time.Time, v
 		if err == nil && status == 200 {
 			if m, ok := parsePoly(body); ok {
 				applyPoly(e, v, m, cur, e.skewOf(m.Time, at))
-				sl, _ = polystrataSlot(m)
+				sl = polystrataSlot(m)
 			}
 		}
 		c.observe(e, at, sl, cur, onLive)
