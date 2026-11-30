@@ -15,8 +15,10 @@ import (
 	"time"
 )
 
-func frontNow(t *testing.T, c *Collector) Engine {
+// frontNow reads the front again an idle interval later.
+func frontNow(t *testing.T, c *Collector, clk *clock) Engine {
 	t.Helper()
+	clk.add(idleEvery)
 	c.refresh(context.Background(), c.engines[0], nil)
 	return engineNamed(t, c.Snapshot(), "front")
 }
@@ -42,7 +44,7 @@ func TestFrontStates(t *testing.T) {
 
 	// The Mac's lazy front with nothing loaded: only /swap and /stats.
 	f.forget()
-	v := frontNow(t, c)
+	v := frontNow(t, c, clk)
 	if v.State != StateUnloaded || v.Model != "" || v.Backend != "" || v.GPU != nil || len(v.Models) != 3 {
 		t.Errorf("lazy: %+v", v)
 	}
@@ -56,7 +58,7 @@ func TestFrontStates(t *testing.T) {
 	for _, s := range []struct{ state, want string }{{frontEmpty, StateUnloaded}, {frontSwapping, StateLoading}, {frontPaused, StatePaused}} {
 		f.set(func(f *fakeSwap) { f.state = s.state })
 		f.forget()
-		if v := frontNow(t, c); v.State != s.want {
+		if v := frontNow(t, c, clk); v.State != s.want {
 			t.Errorf("%s: %+v", s.state, v)
 		}
 		if got := f.seen(); !slices.Equal(got, []string{"/swap", "/stats"}) {
@@ -65,19 +67,20 @@ func TestFrontStates(t *testing.T) {
 	}
 
 	// rgb with PolyStrata: its window, slot, version, totals and own records.
+	t0 := clk.Now()
 	f.set(func(f *fakeSwap) {
 		f.state, f.gpu, f.skew = frontPoly, true, 1500*time.Millisecond
 		f.poly.finished = 7
 		f.poly.records = []map[string]any{
-			{"time": float64(clk.Now().Add(f.skew).Add(-time.Minute).UnixNano()) / 1e9, "duration_s": 9.1, "finish": "stop", "prompt_tokens": 14202,
+			{"time": float64(t0.Add(f.skew).Add(-time.Minute).UnixNano()) / 1e9, "duration_s": 9.1, "finish": "stop", "prompt_tokens": 14202,
 				"reused": 8192, "prompt_read": 6010, "output_tokens": 90, "first_engine_token_s": 7.783, "prompt_ms": 7780.9,
 				"decode_ms": 1343.2, "decode_tok_s": 67.0, "hit_rate": 0.987},
-			{"time": float64(clk.Now().Add(f.skew).Add(-2*time.Minute).UnixNano()) / 1e9, "duration_s": 3, "finish": "<b>free text</b>",
+			{"time": float64(t0.Add(f.skew).Add(-2*time.Minute).UnixNano()) / 1e9, "duration_s": 3, "finish": "<b>free text</b>",
 				"prompt_tokens": 1000, "reused": 0, "output_tokens": 10, "prompt_ms": 500, "decode_ms": 200},
 		}
 		f.requests = []map[string]any{{"start": f.now() - 70_000, "model": "inkling-2-mini:26b", "effort": "high", "budget": 24576}}
 	})
-	v = frontNow(t, c)
+	v = frontNow(t, c, clk)
 	if v.State != StateIdle || v.Backend != BackendPolyStrata || v.Model != "inkling-2-mini:26b" || v.Version != "PolyStrata 0.1.66" {
 		t.Errorf("polystrata: %+v", v)
 	}
@@ -99,7 +102,7 @@ func TestFrontStates(t *testing.T) {
 		t.Fatalf("records: %+v", v.Recent)
 	}
 	l := v.Last
-	wantEnd := clk.Now().Add(-time.Minute)
+	wantEnd := t0.Add(-time.Minute)
 	if l.Source != SourceEngine || *l.Prompt != 14202 || *l.Cached != 8192 || *l.Output != 90 || *l.TTFT != 7.783 ||
 		*l.Prefill != 772.4 || *l.Decode != 67 || *l.CacheHit != 57.7 || l.Finish != "stop" || l.Model != "inkling-2-mini:26b" {
 		t.Errorf("last: %+v", l)
@@ -122,7 +125,7 @@ func TestFrontStates(t *testing.T) {
 	f.set(func(f *fakeSwap) {
 		f.poly.state, f.poly.promptTokens, f.poly.promptRead, f.poly.promptTotal, f.poly.reused, f.poly.generated = "generating", 30000, 6000, 6000, 24000, 40
 	})
-	if v = frontNow(t, c); v.State != StateBusy || !v.Busy || *v.Context.Used != 30040 {
+	if v = frontNow(t, c, clk); v.State != StateBusy || !v.Busy || *v.Context.Used != 30040 {
 		t.Errorf("polystrata writing: %+v %+v", v, v.Context)
 	}
 
@@ -132,7 +135,7 @@ func TestFrontStates(t *testing.T) {
 		f.slot["n_prompt_tokens"] = 20000
 	})
 	f.forget()
-	v = frontNow(t, c)
+	v = frontNow(t, c, clk)
 	if v.State != StateIdle || v.Backend != BackendLlama || v.Version != "b9982-abc" || v.Model != "qwen3.8:27b" {
 		t.Errorf("llama: %+v", v)
 	}
@@ -152,9 +155,9 @@ func TestFrontStates(t *testing.T) {
 		f.slot = map[string]any{"id": 0, "id_task": 3, "is_processing": true, "n_prompt_tokens_processed": 500,
 			"n_prompt_tokens_cache": 30000, "next_token": []any{map[string]any{"n_decoded": 12}}}
 	})
-	v = frontNow(t, c)
+	v = frontNow(t, c, clk)
 	f.forget()
-	v = frontNow(t, c)
+	v = frontNow(t, c, clk)
 	if v.Backend != BackendMLX || v.State != StateBusy || v.Context == nil || *v.Context.Used != 30512 || v.Context.Window != nil {
 		t.Errorf("mlx: %+v %+v", v, v.Context)
 	}

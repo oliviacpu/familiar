@@ -93,6 +93,7 @@ type Request struct {
 	Start    time.Time  `json:"start"`
 	End      *time.Time `json:"end,omitempty"`
 	Prompt   *int       `json:"prompt_tokens,omitempty"` // cached ones included
+	Read     *int       `json:"read_tokens,omitempty"`   // while running: read so far, cached ones included
 	Cached   *int       `json:"cached_tokens,omitempty"`
 	Output   *int       `json:"output_tokens,omitempty"`
 	TTFT     *float64   `json:"ttft_s,omitempty"`
@@ -104,6 +105,11 @@ type Request struct {
 	Finish   string     `json:"finish,omitempty"`    // stop, length…
 	Effort   string     `json:"effort,omitempty"`    // what the front ran it at
 	Budget   *int       `json:"budget,omitempty"`    // its thinking budget
+
+	// What it measured, for the 10-minute means: tokens read and the seconds
+	// that took, tokens written and theirs. When its first token came.
+	readTok, readSec, outTok, outSec float64
+	firstToken                       time.Time
 }
 
 // Totals are an engine's counters since it started.
