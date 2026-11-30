@@ -265,6 +265,7 @@ func TestAIConfig(t *testing.T) {
 		"a b=ollama@http://127.0.0.1:11434",
 		"x=chat@http://127.0.0.1:11434",
 		"x=router@http://127.0.0.1:11430",
+		"x=llama@http://localhost:11430", // the router's port, as another kind
 		"x=ollama@http://127.0.0.1:11434/v1",
 		"x=ollama@http://127.0.0.1:11434/?" + pw,
 		"x=ollama@127.0.0.1:11434",
@@ -341,6 +342,31 @@ func TestBadAIEnginesDontStopFamiliar(t *testing.T) {
 	}
 	if cfg.aiDashboard() != "" {
 		t.Error("a bad dashboard address is kept")
+	}
+}
+
+// Each warning about the model-server settings says what's done instead:
+// ai_poll_seconds out of range is only clamped, and no server is left out
+// for it; a wrong engine, or one at the router's port, is left out alone.
+func TestAIWarningsSayWhatsDone(t *testing.T) {
+	off := false
+	var logged strings.Builder
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	base := Config{URL: "http://127.0.0.1:1", WebhookID: "fake-hook", AIProbe: &off, AISessions: &off, AutoUpdate: &off}
+	poll := base
+	poll.AIPollSeconds = 30
+	newAgent(withDefaults(poll))
+	if got := logged.String(); !strings.Contains(got, "ai_poll_seconds 30") || !strings.Contains(got, "every 5 s instead") ||
+		strings.Contains(got, "others") || strings.Contains(got, "left out") || strings.Contains(got, "usual ports") {
+		t.Errorf("ai_poll_seconds: %q", got)
+	}
+	logged.Reset()
+	router := base
+	router.AIEngines = []ai.EngineConfig{{Name: "mine", Kind: "llama", URL: "http://localhost:11430"}}
+	newAgent(withDefaults(router))
+	if got := logged.String(); !strings.Contains(got, "router") || !strings.Contains(got, "left out") || strings.Contains(got, "11430") {
+		t.Errorf("an engine at the router's port: %q", got)
 	}
 }
 

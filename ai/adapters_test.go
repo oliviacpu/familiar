@@ -561,6 +561,137 @@ func TestModelChangeStartsTheMeansAgain(t *testing.T) {
 	}
 }
 
+// Behind a front, the lifetime means are the server's own: PolyStrata's JSON
+// totals or llama-server's counters, which start again with each model. The
+// front's totals span its models: their request and token counts stay the
+// counting sensors', and their timed requests give the means only where the
+// server keeps no totals (the MLX server), and only once there are some.
+func TestFrontLifetimeMeansAreTheServers(t *testing.T) {
+	clk := newClock()
+	f := newFakeSwap(t, clk)
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
+	c.Once(context.Background())
+	totals := func(n int) map[string]any {
+		timed := map[string]any{"requests": 0, "prompt": 0, "cached": 0, "output": 0, "prompt_ms": 0, "decode_ms": 0}
+		if n > 0 { // 4500 read in 1.7 s, 305 written in 6.1 s: 2647.1 and 50 tok/s
+			timed = map[string]any{"requests": n, "prompt": 12500, "cached": 8000, "output": 305, "prompt_ms": 1700, "decode_ms": 6100}
+		}
+		return map[string]any{"since": f.now() - 3_600_000, "requests": 7, "prompt": 40000, "cached": 8000, "output": 900,
+			"prompt_ms": 1700, "decode_ms": 6100, "timed": timed}
+	}
+	for _, tc := range []struct {
+		name, state     string
+		timed           int
+		prefill, decode float64 // 0: none
+	}{
+		{"PolyStrata", frontPoly, 2, 750, 60},                      // 60000 read in 80 s, 9000 written in 150 s
+		{"PolyStrata, its replies untimed", frontPoly, 0, 750, 60}, // no llama.cpp timings in its replies
+		{"llama-server", frontLlama, 2, 2000, 50},                  // 120000 in 60 s, 9000 in 180 s
+		{"the MLX server", frontMLX, 2, 2647.1, 50},                // no totals of its own
+		{"the MLX server, nothing timed", frontMLX, 0, 0, 0},
+		{"nothing loaded", frontLazy, 2, 0, 0},
+	} {
+		f.set(func(f *fakeSwap) { f.state, f.prom, f.totals = tc.state, llamaProm, totals(tc.timed) })
+		v := frontNow(t, c, clk)
+		var prefill, decode float64
+		if v.Rates != nil && v.Rates.Prefill.Mean != nil {
+			prefill = *v.Rates.Prefill.Mean
+		}
+		if v.Rates != nil && v.Rates.Decode.Mean != nil {
+			decode = *v.Rates.Decode.Mean
+		}
+		if prefill != tc.prefill || decode != tc.decode {
+			t.Errorf("%s: means %v and %v, want %v and %v", tc.name, prefill, decode, tc.prefill, tc.decode)
+		}
+		if v.Totals == nil || deref64(v.Totals.Requests) != 7 || deref64(v.Totals.PromptTokens) != 40000 || deref64(v.Totals.OutputTokens) != 900 {
+			t.Errorf("%s: the front's counts: %+v", tc.name, v.Totals)
+		}
+	}
+}
+
+// The first model Familiar sees could have been loaded at any time: what
+// the front's records say another model did in the 10 minutes before never
+// counts in its means, whether it was loaded when Familiar first looked or
+// loaded after.
+func TestTheFirstModelSeenCountsOnlyItsOwnRecords(t *testing.T) {
+	rec := func(f *fakeSwap, model string, ago time.Duration, promptMs, decodeMs float64) map[string]any {
+		start := f.now() - float64(ago.Milliseconds())
+		return map[string]any{"start": start, "model": model, "first_ms": promptMs, "end": start + promptMs + decodeMs, "prompt": 8000,
+			"cached": 0, "output": 100, "prompt_ms": promptMs, "decode_ms": decodeMs, "complete": true}
+	}
+	for _, first := range []string{frontLlama, frontLazy} {
+		clk := newClock()
+		f := newFakeSwap(t, clk)
+		f.set(func(f *fakeSwap) {
+			f.state, f.prom = first, llamaProm
+			// inkling's: 8000 tok/s reading, 100 writing; qwen's: 2000 and 50.
+			f.requests = []map[string]any{rec(f, "qwen3.8:27b", time.Minute, 4000, 2000), rec(f, "inkling-2-mini:26b", 2*time.Minute, 1000, 1000)}
+		})
+		c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
+		c.Once(context.Background())
+		f.set(func(f *fakeSwap) { f.state = frontLlama })
+		v := frontNow(t, c, clk)
+		if v.Model != "qwen3.8:27b" || v.Rates == nil || v.Rates.Prefill.Mean10m == nil || v.Rates.Decode.Mean10m == nil ||
+			*v.Rates.Prefill.Mean10m != 2000 || *v.Rates.Decode.Mean10m != 50 {
+			t.Errorf("first seen %s, then %s: %+v", first, v.Model, v.Rates)
+		}
+	}
+}
+
+// A front's first_ms is when the reply's first bytes came. A server that
+// sends an empty first delta sends it before reading the prompt: below
+// prompt_ms it's no first token.
+func TestFrontFirstByteBeforeThePromptIsNoFirstToken(t *testing.T) {
+	var sw swapAnswer
+	if err := json.Unmarshal([]byte(`{"now": 1796050000000, "requests": [
+		{"start": 1796049990000, "model": "m", "status": 200, "first_ms": 3, "end": 1796049995000, "prompt": 9000, "cached": 0,
+		 "output": 50, "prompt_ms": 1600, "decode_ms": 3000, "complete": true},
+		{"start": 1796049980000, "model": "m", "status": 200, "first_ms": 1800, "end": 1796049985000, "prompt": 9000, "cached": 0,
+		 "output": 50, "prompt_ms": 1600, "decode_ms": 3000, "complete": true},
+		{"start": 1796049970000, "model": "m", "status": 200, "first_ms": 3, "end": 1796049975000, "prompt": 9000, "output": 50,
+		 "complete": true}]}`), &sw); err != nil {
+		t.Fatal(err)
+	}
+	qs := frontRequests(sw, 0)
+	if len(qs) != 3 || qs[0].TTFT != nil || qs[1].TTFT == nil || *qs[1].TTFT != 1.8 {
+		t.Fatalf("%+v", qs)
+	}
+	if qs[2].TTFT == nil || *qs[2].TTFT != 0.003 { // without prompt_ms there's nothing to tell it by
+		t.Errorf("untimed: %+v", qs[2])
+	}
+}
+
+// The front's record of a request the sampler followed takes the sampler's
+// time to first token, on the read that ends it and every read after.
+func TestFrontRecordTakesTheSampledFirstToken(t *testing.T) {
+	clk := newClock()
+	f := newFakeSwap(t, clk)
+	f.set(func(f *fakeSwap) { f.state, f.prom = frontLlama, llamaProm })
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
+	e := c.engines[0]
+	c.pass(context.Background(), nil)
+	for i, sl := range []map[string]any{llamaBusy(1, 8000, 0), llamaBusy(1, 8000, 20),
+		{"id_task": 2, "is_processing": false, "n_prompt_tokens_processed": 0, "n_prompt_tokens_cache": 0, "next_token": []any{map[string]any{"n_decoded": 0}}}} {
+		f.set(func(f *fakeSwap) {
+			f.slot = sl
+			if i == 2 { // it arrived 300 ms before the sampler saw it start (now less 1 s); its first bytes 1.5 s after that
+				start := f.now() - 1_300
+				f.requests = []map[string]any{{"start": start, "model": "qwen3.8:27b", "status": 200, "first_ms": 1500, "end": start + 1_900,
+					"prompt": 8000, "cached": 0, "output": 60, "prompt_ms": 900, "decode_ms": 1000, "complete": true}}
+			}
+		})
+		clk.add(time.Second)
+		c.refresh(context.Background(), e, nil)
+	}
+	for _, read := range []string{"the read that ended it", "the next read"} {
+		v := engineNamed(t, c.Snapshot(), "front")
+		if v.Last == nil || v.Last.Source != SourceFront || v.Last.TTFT == nil || *v.Last.TTFT != 1 || v.Rates == nil || *v.Rates.TTFT != 1 {
+			t.Errorf("%s: last %+v", read, v.Last)
+		}
+		frontNow(t, c, clk)
+	}
+}
+
 // A front that stops answering mid-request says so in its own name, and
 // shows no request running.
 func TestFrontDownMidRequest(t *testing.T) {

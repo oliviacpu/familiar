@@ -97,6 +97,18 @@ type frontState struct {
 	polySlots  []slot               // PolyStrata's /slots, read at the idle pace, for how full its window is
 	requests   []Request            // the front's own records, on our clock
 	used       map[string]time.Time // those already matched to a sampled request, by key, with their start
+	ttft       map[string]float64   // and that request's time to first token, where the sampler saw it
+}
+
+// sampledFirst gives the front's records the time to first token the
+// sampler saw for the same request: the server's first byte can be an empty
+// delta, its first token can't.
+func (fs *frontState) sampledFirst() {
+	for i := range fs.requests {
+		if s, ok := fs.ttft[fs.requests[i].key]; ok {
+			fs.requests[i].TTFT, fs.requests[i].firstToken = &s, fs.requests[i].Start.Add(time.Duration(s*float64(time.Second)))
+		}
+	}
 }
 
 // refreshFront reads a swap.py front. /swap every read; /stats, /health and
@@ -117,6 +129,7 @@ func (c *Collector) refreshFront(ctx context.Context, e *engine, now time.Time, 
 	fs := &e.front
 	off := e.skewOf(secs(sw.Now), now)
 	fs.requests = frontRequests(sw, off)
+	fs.sampledFirst()
 	slow := now.Sub(fs.statsAt) >= c.idle-c.poll/2
 	active, quiet := false, false // quiet: the front says nothing runs
 	if slow {
@@ -154,7 +167,9 @@ func (c *Collector) refreshFront(ctx context.Context, e *engine, now time.Time, 
 		c.readBackend(ctx, e, now, v, cur, slow, quiet, onLive)
 	}
 	// The front's counts, kept across models, win over the server's own,
-	// which start again with each model: the counters stay counters.
+	// which start again with each model: the counters stay counters. The
+	// server's own stay the lifetime means' (lifetime).
+	v.own = v.Totals
 	if t := frontTotalsOf(sw.Totals, off); t != nil {
 		v.Totals = t
 	}
@@ -341,7 +356,10 @@ func frontRequests(sw swapAnswer, off time.Duration) []Request {
 			end := msTime(*r.End, off)
 			q.End = &end
 		}
-		if ms := atLeast0(r.FirstMs); ms != nil {
+		// first_ms is when the reply's first bytes came. A server that sends an
+		// empty first delta sends it before reading the prompt: a first_ms
+		// below prompt_ms is no first token, and is left out.
+		if ms := atLeast0(r.FirstMs); ms != nil && (q.PromptMs == nil || *ms >= *q.PromptMs) {
 			q.TTFT = fin(round(*ms/1000, 3))
 			q.firstToken = q.Start.Add(time.Duration(*ms * float64(time.Millisecond)))
 		}
@@ -373,9 +391,10 @@ func frontRequests(sw swapAnswer, off time.Duration) []Request {
 	return out
 }
 
-// frontTotalsOf are the front's totals on our clock. The lifetime means
-// come from those of the timed requests (Totals.Timed), never from all of
-// them: a request without timings adds tokens and no time.
+// frontTotalsOf are the front's totals on our clock. Where the lifetime
+// means come from them (lifetime), it's from those of the timed requests
+// (Totals.Timed), never from all of them: a request without timings adds
+// tokens and no time.
 func frontTotalsOf(t *frontTotals, off time.Duration) *Totals {
 	if t == nil {
 		return nil

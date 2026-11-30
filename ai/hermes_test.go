@@ -255,3 +255,69 @@ func TestKeyFile(t *testing.T) {
 		t.Error("a changed file wasn't read again")
 	}
 }
+
+// LocalAI's router takes anything but /router/state for a model call, so no
+// engine is ever at its address, however it's spelled: not a configured one,
+// not Hermes's server, and not the server Hermes's /models says its model
+// runs in. Each is left alone, and why is logged.
+func TestNothingElseGoesToTheRoutersAddress(t *testing.T) {
+	for _, u := range []string{"http://127.0.0.1:11430", "http://localhost:11430", "http://[::1]:11430", "https://127.0.0.1:11430/"} {
+		for _, kind := range []string{KindSwap, KindOllama, KindLlama} {
+			if err := CheckEngines([]EngineConfig{{Name: "mine", Kind: kind, URL: u}}); err == nil || !strings.Contains(err.Error(), "router") {
+				t.Errorf("%s at %s: %v", kind, u, err)
+			}
+		}
+	}
+	if err := CheckEngines([]EngineConfig{{Name: "mine", Kind: KindLlama, URL: "http://127.0.0.1:11431"}}); err != nil {
+		t.Errorf("the next port: %v", err)
+	}
+	p := filepath.Join(t.TempDir(), "server.json")
+	os.WriteFile(p, []byte(`{"base_url":"http://localhost:11430/v1","api_key":"`+fakeKey+`"}`), 0o600)
+	if base, _, err := readHermesBase(p); err == nil || !strings.Contains(err.Error(), "router") || strings.Contains(err.Error(), "11430") {
+		t.Errorf("server.json naming the router: %q %v", base, err)
+	}
+
+	// The same, with the router's address a fake router's, which counts
+	// anything it would have taken for a model call.
+	clk := newClock()
+	ctx := context.Background()
+	r := newFakeRouter(t, clk, nil)
+	was := routerAddr
+	routerAddr = hostPort(r.srv.URL)
+	t.Cleanup(func() { routerAddr = was })
+
+	file := filepath.Join(t.TempDir(), "server.json") // naming the router
+	os.WriteFile(file, []byte(`{"base_url":"`+r.srv.URL+`/v1","api_key":"`+fakeKey+`"}`), 0o600)
+	c, logs := testCollector(t, clk, []EngineConfig{{Name: "mine", Kind: KindLlama, URL: strings.Replace(r.srv.URL, "127.0.0.1", "localhost", 1)}}, nil)
+	c.hermes = &hermesCand{path: file}
+	c.Once(ctx)
+	if len(c.engines) != 0 || !slices.ContainsFunc(*logs, func(l string) bool { return strings.Contains(l, "server.json names LocalAI's router's port") }) {
+		t.Errorf("engines %d, logs %v", len(c.engines), *logs)
+	}
+
+	// Hermes's own server is fine; its model's server is on the router's port.
+	c, h2, _, logs := hermesCollector(t, clk)
+	h2.set(func(f *fakeHermes) { f.state, f.child = "loaded", r.srv.URL })
+	for range 3 {
+		c.pass(ctx, nil)
+		clk.add(idleEvery)
+	}
+	v := engineNamed(t, c.Snapshot(), "hermes")
+	if v.Model != hermesModel || !strings.Contains(v.Note, "router's port") {
+		t.Errorf("hermes: %s %q", v.Model, v.Note)
+	}
+	n := 0
+	for _, l := range *logs {
+		if strings.Contains(l, "on LocalAI's router's port") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("logged %d times: %v", n, *logs)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.paths) != 0 {
+		t.Errorf("the router was asked %v", r.paths)
+	}
+}

@@ -258,7 +258,7 @@ func cmdOnce() error {
 	if cfg.aiOn() {
 		ac, err := cfg.aiSetup()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "familiar: model servers:", err, "(reading the others)")
+			fmt.Fprintln(os.Stderr, "familiar: model servers:", err)
 		}
 		snap = make(chan ai.Snapshot, 1)
 		go func() { snap <- ai.New(ac).Once(context.Background()) }()
@@ -302,7 +302,7 @@ func cmdAI(args []string) error {
 	}
 	ac, err := cfg.aiSetup()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "familiar:", err, "(reading the others)")
+		fmt.Fprintln(os.Stderr, "familiar: model servers:", err)
 	}
 	if *sessions {
 		ac.Engines, ac.Probe, ac.Sessions = nil, false, cfg.aiSessions()

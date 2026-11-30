@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/url"
 	"runtime"
@@ -19,11 +20,21 @@ var loopback = []EngineConfig{
 	{Name: "front", Kind: KindSwap, URL: "http://127.0.0.1:18441"}, // the Mac's
 }
 
+// routerAddr is where LocalAI's router listens on the Mac (a variable for
+// tests). It forwards any path but /router/state as a model call, so nothing
+// else is ever sent there: no configured engine may be at it, and neither
+// may a server Hermes's server.json or its /models name.
+var routerAddr = "127.0.0.1:11430"
+
 func init() {
 	if runtime.GOOS == "darwin" { // LocalAI's router runs on the Mac
-		loopback = append(loopback, EngineConfig{Name: "router", Kind: KindRouter, URL: "http://127.0.0.1:11430"})
+		loopback = append(loopback, EngineConfig{Name: "router", Kind: KindRouter, URL: "http://" + routerAddr})
 	}
 }
+
+// isRouterAddr is whether an address is LocalAI's router's, however it
+// spells this machine (localhost, 127.0.0.1, [::1]).
+func isRouterAddr(raw string) bool { return isLoopback(raw) && hostPort(raw) == routerAddr }
 
 // shapeOf says which kind of server a /v1/models answer came from, by what
 // its entries carry: swap.py marks each `loaded`, a llama.cpp router gives
@@ -124,6 +135,7 @@ const (
 	verified verdict = iota
 	unreachable
 	mismatched
+	slow // the router's port took longer than requestTimeout to answer /router/state
 )
 
 // verify checks that a server is the kind expected before anything else is
@@ -134,11 +146,15 @@ const (
 // swap.py (whose entries carry `loaded`). Hermes's llama.cpp answers 401
 // without its key; the client reads the key then and asks again. The Mac's
 // router forwards /v1/models as a model call, so it's asked only for
-// /router/state.
+// /router/state, which it answers in milliseconds. An answer that doesn't
+// come in time is slow: an old swap.py there would be loading a model for
+// it, and asked again it would load one again.
 func verify(ctx context.Context, cl *client) (verdict, listing) {
 	if cl.kind == KindRouter {
 		status, body, err := cl.get(ctx, "/router/state", "")
 		switch {
+		case err != nil && ctx.Err() == nil && timedOut(err):
+			return slow, listing{}
 		case err != nil:
 			return unreachable, listing{}
 		case status != 200 || !isRouterState(body):
@@ -167,6 +183,12 @@ func verify(ctx context.Context, cl *client) (verdict, listing) {
 		}
 	}
 	return verified, l
+}
+
+// timedOut is whether a request gave up waiting for its answer.
+func timedOut(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // hostPort is an address's host and port, with every loopback name
