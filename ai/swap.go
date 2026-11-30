@@ -98,15 +98,20 @@ type frontState struct {
 	requests   []Request            // the front's own records, on our clock
 	used       map[string]time.Time // those already matched to a sampled request, by key, with their start
 	ttft       map[string]float64   // and that request's time to first token, where the sampler saw it
+	own        *Totals              // the server's own totals, from its last read that gave them, for the model loaded now
+	noMetrics  bool                 // the llama-server behind answers /metrics 404 or 501: started without --metrics
 }
 
-// sampledFirst gives the front's records the time to first token the
-// sampler saw for the same request: the server's first byte can be an empty
-// delta, its first token can't.
+// sampledFirst gives the front's records that have no time to first token of
+// their own (no first_ms, or one before the prompt was read: an empty first
+// delta, which frontRequests drops) the one the sampler saw for the same
+// request. The front's own, timed from the request's arrival, is never
+// replaced: the sampler's is good only to within a poll.
 func (fs *frontState) sampledFirst() {
 	for i := range fs.requests {
-		if s, ok := fs.ttft[fs.requests[i].key]; ok {
-			fs.requests[i].TTFT, fs.requests[i].firstToken = &s, fs.requests[i].Start.Add(time.Duration(s*float64(time.Second)))
+		q := &fs.requests[i]
+		if s, ok := fs.ttft[q.key]; ok && q.TTFT == nil {
+			q.TTFT, q.firstToken = &s, q.Start.Add(time.Duration(s*float64(time.Second)))
 		}
 	}
 }
@@ -168,8 +173,8 @@ func (c *Collector) refreshFront(ctx context.Context, e *engine, now time.Time, 
 	}
 	// The front's counts, kept across models, win over the server's own,
 	// which start again with each model: the counters stay counters. The
-	// server's own stay the lifetime means' (lifetime).
-	v.own = v.Totals
+	// server's own, as last read, stay the lifetime means' (lifetime).
+	v.own, v.noMetrics = fs.own, fs.noMetrics
 	if t := frontTotalsOf(sw.Totals, off); t != nil {
 		v.Totals = t
 	}
@@ -192,7 +197,7 @@ func (c *Collector) unloaded(e *engine, now time.Time, onLive func(LiveUpdate)) 
 func (c *Collector) readBackend(ctx context.Context, e *engine, now time.Time, v *Engine, cur string, slow, quiet bool, onLive func(LiveUpdate)) {
 	fs := &e.front
 	if fs.backendFor != cur { // another model, another server: its counters and tasks start again
-		fs.backend, fs.props, fs.maxContext, fs.polySlots = "", nil, nil, nil
+		fs.backend, fs.props, fs.maxContext, fs.polySlots, fs.own, fs.noMetrics = "", nil, nil, nil, nil, false
 		e.book.forget()
 		e.book.changeModel(now, cur)
 		e.engineRecs = nil
@@ -273,10 +278,19 @@ func (c *Collector) readBackend(ctx context.Context, e *engine, now time.Time, v
 				sl = polystrataSlot(m)
 			}
 		}
+		if v.Totals != nil { // a read that failed keeps the last one's
+			fs.own = v.Totals
+		}
 		c.observe(e, at, sl, cur, onLive)
 	case BackendLlama:
 		r := c.readLlama(ctx, e.cl, fs.props)
 		c.applyLlama(e, v, r, cur)
+		switch {
+		case v.Totals != nil:
+			fs.own, fs.noMetrics = v.Totals, false
+		case r.promStatus == 404 || r.promStatus == 501: // llama-server without --metrics answers 501
+			fs.own, fs.noMetrics = nil, true
+		} // any other failed read keeps the last one's
 		c.count(e, r.promAt, r.prom)
 		sl = followed(r, e.samp)
 		c.observe(e, r.slotsAt, sl, cur, onLive)

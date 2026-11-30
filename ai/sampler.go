@@ -196,7 +196,10 @@ func (s *sampler) observe(t time.Time, sl *slot, model string) *Request {
 	if decoded > 0 && c.prefillEnd == nil {
 		end := t
 		c.prefillEnd = &end
-		if c.startSeen {
+		// First seen already writing, its first token came some time since the
+		// last read: under a poll after it started, which is no time to first
+		// token. It stays unknown, never 0.
+		if c.startSeen && t.After(c.start) {
 			c.ttft = fin(round(t.Sub(c.start).Seconds(), 3))
 		}
 		c.prompt = ptr(c.processed)
@@ -334,7 +337,7 @@ func (s *sampler) end(t time.Time, incomplete bool) *Request {
 		r.PromptMs, r.DecodeMs = nil, nil
 	}
 	r.rates()
-	if c.prefillEnd != nil {
+	if c.prefillEnd != nil && c.prefillEnd.After(c.start) { // one first seen already writing has no first token time (observe)
 		r.firstToken = *c.prefillEnd
 	}
 	if s.onEnd != nil {

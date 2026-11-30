@@ -320,12 +320,14 @@ func (c *Collector) refreshLlama(ctx context.Context, e *engine, now time.Time, 
 
 // llamaRead is one read of a llama-server's /props, /slots and /metrics, and
 // when the /slots and /metrics answers arrived: a sample's time is its
-// answer's, not when the read began.
+// answer's, not when the read began. promStatus is /metrics' status, 0 when
+// it didn't answer.
 type llamaRead struct {
 	props           *props
 	slots           []slot
 	slotsOK         bool
 	prom            map[string]float64
+	promStatus      int
 	slotsAt, promAt time.Time
 }
 
@@ -336,8 +338,11 @@ func (c *Collector) readLlama(ctx context.Context, cl *client, p *props) llamaRe
 		r.slots, r.slotsOK = parseSlots(body)
 	}
 	r.slotsAt = c.now()
-	if status, body, err := cl.get(ctx, "/metrics", "text/plain"); err == nil && status == 200 {
-		r.prom = parseProm(body)
+	if status, body, err := cl.get(ctx, "/metrics", "text/plain"); err == nil {
+		r.promStatus = status
+		if status == 200 {
+			r.prom = parseProm(body)
+		}
 	}
 	r.promAt = c.now()
 	return r
