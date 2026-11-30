@@ -68,6 +68,10 @@ type fakeSwap struct {
 	prom     string
 	model    string // the weights file /props names
 	requests []map[string]any
+	totals   map[string]any           // /swap's totals, as LocalAI's request timings add them up
+	fail     map[string]int           // paths that answer with this status instead
+	latency  map[string]time.Duration // how long each path takes to answer, on the fake clock
+	jitter   time.Duration            // added to the times it reports, as a read's latency would be
 }
 
 type polyLiveState struct {
@@ -108,7 +112,7 @@ func (f *fakeSwap) current() any {
 	return nil
 }
 
-func (f *fakeSwap) now() float64 { return float64(f.clk.Now().Add(f.skew).UnixMilli()) }
+func (f *fakeSwap) now() float64 { return float64(f.clk.Now().Add(f.skew + f.jitter).UnixMilli()) }
 
 func reply(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("content-type", "application/json")
@@ -136,14 +140,25 @@ func (f *fakeSwap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(w, 503, map[string]any{"error": "fake: that would have loaded a model"})
 		return
 	}
+	if d := f.latency[r.URL.Path]; d > 0 {
+		f.clk.add(d)
+	}
+	if status := f.fail[r.URL.Path]; status != 0 {
+		reply(w, status, map[string]any{"error": "fake"})
+		return
+	}
 	cur := f.current()
 	swapping := f.state == frontSwapping
 	paused := f.state == frontPaused
 	models := []string{"inkling-2-mini:26b", "qwen3.6:35b", "qwen3.8:27b"}
 	switch r.URL.Path {
 	case "/swap":
-		reply(w, 200, map[string]any{"current": cur, "swapping": swapping, "models": models, "default": "qwen3.6:35b",
-			"paused": paused, "requests": f.requests, "now": f.now()})
+		answer := map[string]any{"current": cur, "swapping": swapping, "models": models, "default": "qwen3.6:35b",
+			"paused": paused, "requests": f.requests, "now": f.now()}
+		if f.totals != nil {
+			answer["totals"] = f.totals
+		}
+		reply(w, 200, answer)
 		return
 	case "/models":
 		reply(w, 200, map[string]any{"data": []any{}})
@@ -216,7 +231,7 @@ func (f *fakeSwap) backend(w http.ResponseWriter, path string) {
 				"totals": map[string]any{"since": float64(f.clk.Now().Add(f.skew).UnixNano())/1e9 - 3600, "requests": p.finished,
 					"prompt_tokens": 140000, "reused": 80000, "output_tokens": 9000, "prompt_ms": 80000, "decode_ms": 150000},
 				"conversation_cache": map[string]any{"entries": 3, "tokens": 50000},
-				"time":               float64(f.clk.Now().Add(f.skew).UnixNano()) / 1e9})
+				"time":               float64(f.clk.Now().Add(f.skew+f.jitter).UnixNano()) / 1e9})
 		}
 	case frontLlama:
 		switch path {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -29,7 +30,8 @@ type fakeBroker struct {
 	user, password string
 
 	mu       sync.Mutex
-	silent   bool // stops confirming messages, like a broker that's hung
+	silent   bool   // stops confirming messages, like a broker that's hung
+	slowAI   string // stops confirming messages on topics under this one
 	clients  map[*brokerClient]bool
 	connects []brokerConnect
 	msgs     []brokerMsg
@@ -129,7 +131,7 @@ func (b *fakeBroker) serve(conn net.Conn) {
 			topic, rest := string(body[2:2+n]), body[2+n:]
 			if qos > 0 {
 				b.mu.Lock()
-				silent := b.silent
+				silent := b.silent || (b.slowAI != "" && strings.HasPrefix(topic, b.slowAI))
 				b.mu.Unlock()
 				if !silent {
 					c.write(0x40, rest[:2]) // PUBACK
@@ -747,6 +749,17 @@ func TestAIDiscoveryStable(t *testing.T) {
 		}
 		return lastJSON(t, b, stateTopic)
 	}
+	// Just started: nothing known yet but where the servers are. Each sensor
+	// their kinds can fill is described now, unknown, so none is described
+	// again as its first value arrives.
+	empty := &ai.Snapshot{V: 1, At: time.Now(), Engines: []ai.Engine{{Name: "front", Kind: ai.KindSwap, URL: "http://127.0.0.1:18441", State: ai.StateOff}},
+		Router: &ai.Router{URL: "http://127.0.0.1:11430", State: ai.StateOff}}
+	s := report(empty)
+	for _, id := range []string{"ai_front_decode_speed", "ai_front_requests", "ai_front_model_size", "ai_router_calls", "ai_router_first_token"} {
+		if v, ok := s[id]; !ok || v != nil {
+			t.Errorf("just started: %s = %v, want unknown", id, v)
+		}
+	}
 	for _, st := range []string{"idle", "decode", "off", "model", "unloaded", "idle"} {
 		s := report(aiSnap(st))
 		switch st {
@@ -774,7 +787,7 @@ func TestAIDiscoveryStable(t *testing.T) {
 		}
 	}
 	if n := len(b.messages(discoveryTopic)); n != 1 {
-		t.Fatalf("%d discovery messages through the states, want 1", n)
+		t.Fatalf("%d discovery messages from nothing known through the states, want 1", n)
 	}
 	cmps := lastJSON(t, b, discoveryTopic)["components"].(map[string]any)
 	if c := cmps["ai_front_decode_speed"].(map[string]any); c["default_entity_id"] != "sensor.macbook_model_front_decode_speed" ||
@@ -835,7 +848,10 @@ func TestAITopics(t *testing.T) {
 	end := ai.LiveUpdate{Engine: "front", At: time.Now(), Live: ai.Live{Phase: ai.PhaseIdle}, Ended: &ai.Request{Source: ai.SourceSampled, Output: ip(300)}}
 	a.publishLive(end)
 	waitFor(t, "the idle message", func() bool { return len(b.messages(liveTopic)) == 3 })
-	a.publishLive(end) // idle again: nothing more
+	if p := b.messages(liveTopic)[2].Payload; !strings.Contains(p, `"ended":{"source":"sampled"`) {
+		t.Errorf("the request that ended isn't in the idle message: %s", p)
+	}
+	a.publishLive(ai.LiveUpdate{Engine: "front", At: time.Now(), Live: ai.Live{Phase: ai.PhaseIdle}}) // idle again: nothing more
 	time.Sleep(100 * time.Millisecond)
 	ms = b.messages(liveTopic)
 	if len(ms) != 3 {
@@ -851,7 +867,7 @@ func TestAITopics(t *testing.T) {
 	// The request that ended sends the snapshot; a second one soon after waits its turn.
 	waitFor(t, "the snapshot after the request", func() bool { return len(b.messages(aiTopic)) == 2 })
 	start := time.Now()
-	a.publishAI()
+	a.publishAI(context.Background())
 	time.Sleep(100 * time.Millisecond)
 	if n := len(b.messages(aiTopic)); n != 2 {
 		t.Errorf("a snapshot went %v after the last", time.Since(start))
@@ -864,7 +880,7 @@ func TestAITopics(t *testing.T) {
 	if _, ok := transport(newMobileApp("http://127.0.0.1:1", "fake-hook")).(topics); ok {
 		t.Error("the webhook has topics")
 	}
-	if err := m.publishTopic("ai/#", nil, false, 0); err == nil {
+	if err := m.publishTopic(context.Background(), "ai/#", nil, false, 0); err == nil {
 		t.Error("a wildcard topic was taken")
 	}
 }
@@ -907,5 +923,56 @@ func TestAISessionsTopic(t *testing.T) {
 	r := testReading()
 	if _, err := a.report(context.Background(), r); err != nil || len(b.messages(topic)) != 3 {
 		t.Errorf("sent without conversations: %v", err)
+	}
+}
+
+// The AI topics wait no longer than the reading's tick has left, like the
+// state does.
+func TestAITopicsKeepToTheTick(t *testing.T) {
+	b := newFakeBroker(t, "spellbook", fakePassword)
+	m := testMQTT(t, b, fakePassword)
+	<-m.settled
+	b.mu.Lock()
+	b.slowAI = "familiar/spellbook/ai"
+	b.mu.Unlock()
+	a := &agent{cfg: withDefaults(Config{Name: "spellbook"}), transport: m, types: map[string]string{}, aiEvery: time.Millisecond}
+	r := testReading()
+	r.AI, r.AISessions = aiSnap("idle"), aiSessions("busy")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := a.report(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("a reading with a 1 s tick took %v", d)
+	}
+}
+
+// What can't be sent as JSON (a NaN somewhere) isn't sent at all: an empty
+// retained message would wipe the topic.
+func TestAITopicsSkipWhatCantBeSent(t *testing.T) {
+	const aiTopic = "familiar/spellbook/ai"
+	b := newFakeBroker(t, "spellbook", fakePassword)
+	m := testMQTT(t, b, fakePassword)
+	a := &agent{cfg: withDefaults(Config{Name: "spellbook"}), transport: m, types: map[string]string{}, aiEvery: time.Millisecond}
+	if _, err := a.report(context.Background(), testReading()); err != nil {
+		t.Fatal(err)
+	}
+	s := aiSnap("idle")
+	s.Engines[0].Rates.Decode.Last = f(math.NaN())
+	a.mu.Lock()
+	a.last.AI = s
+	a.mu.Unlock()
+	a.publishAI(context.Background())
+	sess := aiSessions("busy")
+	sess.Harnesses[0].Context.Fill = f(math.Inf(1))
+	a.publishSessions(context.Background(), sess)
+	a.publishLive(ai.LiveUpdate{Engine: "front", At: time.Now(), Live: ai.Live{Phase: ai.PhaseDecode, Decode: f(math.NaN())}})
+	time.Sleep(200 * time.Millisecond)
+	for _, topic := range []string{aiTopic, aiTopic + "/sessions", aiTopic + "/live"} {
+		if ms := b.messages(topic); len(ms) != 0 {
+			t.Errorf("%s: %+v", topic, ms)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -191,9 +192,9 @@ func skew(theirs *float64, now time.Time) time.Duration {
 }
 
 // polyRequests are PolyStrata's own records of its last requests, on our
-// clock, newest first.
-func polyRequests(m *polyMetrics, model string, now time.Time) []Request {
-	off := skew(m.Time, now)
+// clock (its own runs off ahead of ours), newest first. Each is known by the
+// time PolyStrata gave it, which no read's latency moves.
+func polyRequests(m *polyMetrics, model string, off time.Duration) []Request {
 	var out []Request
 	for _, r := range m.Requests {
 		if r.Time == nil {
@@ -206,7 +207,7 @@ func polyRequests(m *polyMetrics, model string, now time.Time) []Request {
 		}
 		q := Request{Source: SourceEngine, Model: model, Start: start, End: &end, Prompt: intp(r.PromptTokens),
 			Cached: intp(r.Reused), Output: intp(r.OutputTokens), TTFT: r.FirstToken, PromptMs: r.PromptMs, DecodeMs: r.DecodeMs,
-			Finish: finish(r.Finish)}
+			Finish: finish(r.Finish), key: "engine|" + strconv.FormatFloat(*r.Time, 'f', -1, 64)}
 		read := r.PromptRead
 		if read == nil && r.PromptTokens != nil && r.Reused != nil {
 			v := *r.PromptTokens - *r.Reused
@@ -224,7 +225,7 @@ func polyRequests(m *polyMetrics, model string, now time.Time) []Request {
 			q.outTok, q.outSec = *r.OutputTokens, *r.DecodeMs/1000
 		}
 		if r.PromptTokens != nil && *r.PromptTokens > 0 && r.Reused != nil {
-			q.CacheHit = ptr(round(100**r.Reused / *r.PromptTokens, 1))
+			q.CacheHit = fin(round(100**r.Reused / *r.PromptTokens, 1))
 		}
 		out = append(out, q)
 	}
@@ -232,7 +233,7 @@ func polyRequests(m *polyMetrics, model string, now time.Time) []Request {
 	return out
 }
 
-func polyTotals(m *polyMetrics, now time.Time) *Totals {
+func polyTotals(m *polyMetrics, off time.Duration) *Totals {
 	t := m.Totals
 	if t == nil {
 		return nil
@@ -243,7 +244,7 @@ func polyTotals(m *polyMetrics, now time.Time) *Totals {
 		out.ReadTokens = int64p(ptr(*t.PromptTokens - *t.Reused))
 	}
 	if t.Since != nil && *t.Since > 0 {
-		s := time.Unix(0, int64(*t.Since*1e9)).Add(-skew(m.Time, now))
+		s := time.Unix(0, int64(*t.Since*1e9)).Add(-off)
 		out.Since = &s
 	}
 	return out
@@ -302,6 +303,7 @@ func (c *Collector) refreshLlama(ctx context.Context, e *engine, now time.Time, 
 	if len(e.list.ids) > 0 {
 		v.Model = e.list.ids[0]
 	}
+	e.book.changeModel(now, v.Model)
 	st := &e.llama
 	if st.props == nil || now.Sub(st.propsAt) >= slowEvery {
 		if status, body, err := e.cl.get(ctx, "/props", ""); err == nil && status == 200 {
@@ -309,25 +311,36 @@ func (c *Collector) refreshLlama(ctx context.Context, e *engine, now time.Time, 
 		}
 		st.propsAt = now
 	}
-	r := llamaRead{props: st.props}
-	if status, body, err := e.cl.get(ctx, "/slots", ""); err == nil && status == 200 {
-		r.slots, r.slotsOK = parseSlots(body)
-	}
-	if status, body, err := e.cl.get(ctx, "/metrics", "text/plain"); err == nil && status == 200 {
-		r.prom = parseProm(body)
-	}
+	r := c.readLlama(ctx, e.cl, st.props)
 	c.applyLlama(e, v, r, v.Model)
-	c.count(e, now, r.prom)
-	c.observe(e, now, followed(r, e.samp), v.Model, onLive)
+	c.count(e, r.promAt, r.prom)
+	c.observe(e, r.slotsAt, followed(r, e.samp), v.Model, onLive)
 	return c.next(e, now, false), nil
 }
 
-// llamaRead is one read of a llama-server's /props, /slots and /metrics.
+// llamaRead is one read of a llama-server's /props, /slots and /metrics, and
+// when the /slots and /metrics answers arrived: a sample's time is its
+// answer's, not when the read began.
 type llamaRead struct {
-	props   *props
-	slots   []slot
-	slotsOK bool
-	prom    map[string]float64
+	props           *props
+	slots           []slot
+	slotsOK         bool
+	prom            map[string]float64
+	slotsAt, promAt time.Time
+}
+
+// readLlama reads a llama-server's /slots and /metrics.
+func (c *Collector) readLlama(ctx context.Context, cl *client, p *props) llamaRead {
+	r := llamaRead{props: p}
+	if status, body, err := cl.get(ctx, "/slots", ""); err == nil && status == 200 {
+		r.slots, r.slotsOK = parseSlots(body)
+	}
+	r.slotsAt = c.now()
+	if status, body, err := cl.get(ctx, "/metrics", "text/plain"); err == nil && status == 200 {
+		r.prom = parseProm(body)
+	}
+	r.promAt = c.now()
+	return r
 }
 
 // applyLlama fills in an engine from a llama-server read: its model, window,
@@ -382,7 +395,7 @@ func contextOf(window, used *int) *Context {
 	}
 	c := &Context{Window: window, Used: used}
 	if window != nil && used != nil && *window > 0 {
-		c.Fill = ptr(round(100*float64(*used)/float64(*window), 1))
+		c.Fill = fin(round(100*float64(*used)/float64(*window), 1))
 	}
 	return c
 }
@@ -493,7 +506,16 @@ func perSecond(tokens, ms *float64) *float64 {
 	if tokens == nil || ms == nil || *ms <= 0 || *tokens < 0 {
 		return nil
 	}
-	return ptr(round(*tokens*1000 / *ms, 1))
+	return fin(round(*tokens*1000 / *ms, 1))
+}
+
+// fin is v, or nil when it's NaN or infinite, which JSON can't carry: a
+// snapshot with one couldn't be sent at all.
+func fin(v float64) *float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil
+	}
+	return &v
 }
 
 func secs(ms *float64) *float64 {

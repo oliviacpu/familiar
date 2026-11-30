@@ -3,6 +3,8 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"strconv"
 	"time"
 )
 
@@ -15,20 +17,58 @@ const (
 
 // swapAnswer is swap.py's GET /swap.
 type swapAnswer struct {
-	Current  *string    `json:"current"`
-	Swapping bool       `json:"swapping"`
-	Models   []string   `json:"models"`
-	Default  *string    `json:"default"`
-	Paused   bool       `json:"paused"`
-	Now      *float64   `json:"now"` // its clock, epoch milliseconds
-	Requests []frontReq `json:"requests"`
+	Current  *string      `json:"current"`
+	Swapping bool         `json:"swapping"`
+	Models   []string     `json:"models"`
+	Default  *string      `json:"default"`
+	Paused   bool         `json:"paused"`
+	Now      *float64     `json:"now"` // its clock, epoch milliseconds
+	Requests []frontReq   `json:"requests"`
+	Totals   *frontTotals `json:"totals"` // with LocalAI's request timings; an older front has none
 }
 
+// frontReq is one of the front's records of its last requests. Its start,
+// model, effort and budget are there from when it arrives; the rest is
+// LocalAI's request timings, from the reply as it ended, all null on an older
+// front, and the timings null where the server gave none (mlx-lm). Its path
+// isn't read.
 type frontReq struct {
-	Start  *float64 `json:"start"` // epoch milliseconds, its clock
-	Model  *string  `json:"model"`
-	Effort *string  `json:"effort"`
-	Budget *float64 `json:"budget"`
+	Start     *float64 `json:"start"` // epoch milliseconds, its clock
+	Model     *string  `json:"model"`
+	Effort    *string  `json:"effort"`
+	Budget    *float64 `json:"budget"`
+	Status    *float64 `json:"status"`
+	FirstMs   *float64 `json:"first_ms"` // from its start to the reply's first byte
+	End       *float64 `json:"end"`      // epoch milliseconds, its clock
+	Prompt    *float64 `json:"prompt"`   // cached ones included
+	Cached    *float64 `json:"cached"`
+	Output    *float64 `json:"output"`
+	PromptMs  *float64 `json:"prompt_ms"`
+	DecodeMs  *float64 `json:"decode_ms"`
+	PromptTPS *float64 `json:"prompt_tps"` // uncached prompt tokens a second
+	DecodeTPS *float64 `json:"decode_tps"`
+	Finish    *string  `json:"finish"`
+	Complete  *bool    `json:"complete"` // false: the reply was cut off
+}
+
+// frontTotals are the front's sums since it started: of every request, and
+// (timed) of those that carried timings.
+type frontTotals struct {
+	Since    *float64 `json:"since"` // epoch milliseconds, its clock
+	Requests *float64 `json:"requests"`
+	Prompt   *float64 `json:"prompt"`
+	Cached   *float64 `json:"cached"`
+	Output   *float64 `json:"output"`
+	PromptMs *float64 `json:"prompt_ms"`
+	DecodeMs *float64 `json:"decode_ms"`
+	Timed    *struct {
+		Requests *float64 `json:"requests"`
+		Prompt   *float64 `json:"prompt"`
+		Cached   *float64 `json:"cached"`
+		Output   *float64 `json:"output"`
+		PromptMs *float64 `json:"prompt_ms"`
+		DecodeMs *float64 `json:"decode_ms"`
+	} `json:"timed"`
 }
 
 // statsAnswer is swap.py's GET /stats. gpu is null where there's no nvidia-smi.
@@ -53,10 +93,10 @@ type frontState struct {
 	propsFor   string
 	stats      statsAnswer // /stats, read at the idle pace (it runs nvidia-smi)
 	statsAt    time.Time
-	maxContext *float64       // PolyStrata's /health
-	polySlots  []slot         // PolyStrata's /slots, read at the idle pace, for how full its window is
-	requests   []Request      // the front's own records, on our clock
-	used       map[int64]bool // those already matched to a sampled request
+	maxContext *float64             // PolyStrata's /health
+	polySlots  []slot               // PolyStrata's /slots, read at the idle pace, for how full its window is
+	requests   []Request            // the front's own records, on our clock
+	used       map[string]time.Time // those already matched to a sampled request, by key, with their start
 }
 
 // refreshFront reads a swap.py front. /swap every read; /stats, /health and
@@ -75,14 +115,16 @@ func (c *Collector) refreshFront(ctx context.Context, e *engine, now time.Time, 
 		return c.idle, errUnexpected
 	}
 	fs := &e.front
-	fs.requests = frontRequests(sw, now)
+	off := e.skewOf(secs(sw.Now), now)
+	fs.requests = frontRequests(sw, off)
 	slow := now.Sub(fs.statsAt) >= c.idle-c.poll/2
-	active := false
+	active, quiet := false, false // quiet: the front says nothing runs
 	if slow {
 		var st statsAnswer
 		if status, body, err := e.cl.get(ctx, "/stats", ""); err == nil && status == 200 && json.Unmarshal(body, &st) == nil {
 			fs.stats = st
 			active = num(st.Active) > 0
+			quiet = st.Active != nil && !active
 		}
 		fs.statsAt = now
 	}
@@ -108,9 +150,14 @@ func (c *Collector) refreshFront(ctx context.Context, e *engine, now time.Time, 
 	}
 	if cur == "" || sw.Swapping || sw.Paused {
 		c.unloaded(e, now, onLive)
-		return c.next(e, now, active), nil
+	} else {
+		c.readBackend(ctx, e, now, v, cur, slow, quiet, onLive)
 	}
-	c.readBackend(ctx, e, now, v, cur, slow, onLive)
+	// The front's counts, kept across models, win over the server's own,
+	// which start again with each model: the counters stay counters.
+	if t := frontTotalsOf(sw.Totals, off); t != nil {
+		v.Totals = t
+	}
 	return c.next(e, now, active), nil
 }
 
@@ -125,12 +172,14 @@ func (c *Collector) unloaded(e *engine, now time.Time, onLive func(LiveUpdate)) 
 
 // readBackend reads the server behind a front, which /health names:
 // PolyStrata's gives its window and service, llama-server's and MLX's only a
-// status, and only llama-server answers /props.
-func (c *Collector) readBackend(ctx context.Context, e *engine, now time.Time, v *Engine, cur string, slow bool, onLive func(LiveUpdate)) {
+// status, and only llama-server answers /props. quiet is the front saying
+// nothing runs: a request whose slot can't be read is over.
+func (c *Collector) readBackend(ctx context.Context, e *engine, now time.Time, v *Engine, cur string, slow, quiet bool, onLive func(LiveUpdate)) {
 	fs := &e.front
 	if fs.backendFor != cur { // another model, another server: its counters and tasks start again
 		fs.backend, fs.props, fs.maxContext, fs.polySlots = "", nil, nil, nil
 		e.book.forget()
+		e.book.changeModel(now, cur)
 		e.engineRecs = nil
 		c.live(e, now, e.samp.finish(now), onLive)
 		e.samp.task = nil
@@ -139,6 +188,7 @@ func (c *Collector) readBackend(ctx context.Context, e *engine, now time.Time, v
 	if slow || fs.backend == "" {
 		status, body, err := e.cl.get(ctx, "/health", "")
 		if err != nil {
+			c.observe(e, c.now(), nil, cur, onLive)
 			return
 		}
 		var h struct {
@@ -167,17 +217,20 @@ func (c *Collector) readBackend(ctx context.Context, e *engine, now time.Time, v
 			fs.backend = BackendPolyStrata
 		}
 	}
-	if fs.backend != BackendMLX && (fs.props == nil || fs.propsFor != cur || now.Sub(fs.propsAt) >= slowEvery) {
+	// mlx_lm.server has no /props. A server taken for it is asked again once a
+	// minute, in case it was a llama-server whose /props failed once.
+	stale := now.Sub(fs.propsAt) >= slowEvery
+	if (fs.backend != BackendMLX && (fs.props == nil || fs.propsFor != cur || stale)) || (fs.backend == BackendMLX && stale) {
 		if status, body, err := e.cl.get(ctx, "/props", ""); err == nil {
 			p, ok := parseProps(body)
 			switch {
 			case status == 200 && ok:
 				fs.props, fs.propsFor, fs.propsAt = p, cur, now
-				if fs.backend == "" {
+				if fs.backend == "" || fs.backend == BackendMLX {
 					fs.backend = BackendLlama
 				}
-			case fs.backend == "":
-				fs.backend = BackendMLX // mlx_lm.server has no /props
+			case fs.backend == "" || fs.backend == BackendMLX:
+				fs.backend, fs.propsAt = BackendMLX, now
 			}
 		}
 	}
@@ -185,6 +238,7 @@ func (c *Collector) readBackend(ctx context.Context, e *engine, now time.Time, v
 	v.Backend = fs.backend
 	e.samp.server = map[string]string{BackendPolyStrata: "PolyStrata", BackendLlama: "llama-server", BackendMLX: "the MLX server"}[fs.backend]
 
+	var sl *slot
 	switch fs.backend {
 	case BackendPolyStrata:
 		if slow || fs.polySlots == nil {
@@ -196,32 +250,35 @@ func (c *Collector) readBackend(ctx context.Context, e *engine, now time.Time, v
 		if v.Context != nil && v.Context.Window == nil && fs.maxContext != nil {
 			v.Context = contextOf(intp(fs.maxContext), v.Context.Used)
 		}
-		var sl *slot
-		if status, body, err := e.cl.get(ctx, "/metrics", "application/json"); err == nil && status == 200 {
+		status, body, err := e.cl.get(ctx, "/metrics", "application/json")
+		at := c.now()
+		if err == nil && status == 200 {
 			if m, ok := parsePoly(body); ok {
-				applyPoly(e, v, m, cur, now)
+				applyPoly(e, v, m, cur, e.skewOf(m.Time, at))
 				sl, _ = polystrataSlot(m)
 			}
 		}
-		c.observe(e, now, sl, cur, onLive)
+		c.observe(e, at, sl, cur, onLive)
 	case BackendLlama:
-		r := llamaRead{props: fs.props}
-		if status, body, err := e.cl.get(ctx, "/slots", ""); err == nil && status == 200 {
-			r.slots, r.slotsOK = parseSlots(body)
-		}
-		if status, body, err := e.cl.get(ctx, "/metrics", "text/plain"); err == nil && status == 200 {
-			r.prom = parseProm(body)
-		}
+		r := c.readLlama(ctx, e.cl, fs.props)
 		c.applyLlama(e, v, r, cur)
-		c.count(e, now, r.prom)
-		c.observe(e, now, followed(r, e.samp), cur, onLive)
+		c.count(e, r.promAt, r.prom)
+		sl = followed(r, e.samp)
+		c.observe(e, r.slotsAt, sl, cur, onLive)
 	case BackendMLX:
 		r := llamaRead{}
 		if status, body, err := e.cl.get(ctx, "/slots", ""); err == nil && status == 200 {
 			r.slots, r.slotsOK = parseSlots(body)
 		}
+		r.slotsAt = c.now()
 		c.applyLlama(e, v, r, cur)
-		c.observe(e, now, followed(r, e.samp), cur, onLive)
+		sl = followed(r, e.samp)
+		c.observe(e, r.slotsAt, sl, cur, onLive)
+	default:
+		return
+	}
+	if sl == nil && quiet {
+		c.live(e, now, e.samp.abandon(), onLive)
 	}
 }
 
@@ -244,13 +301,14 @@ func (c *Collector) count(e *engine, now time.Time, prom map[string]float64) {
 }
 
 // applyPoly takes PolyStrata's own figures: its version, totals, last
-// requests, queue, and how full its window is while it runs.
-func applyPoly(e *engine, v *Engine, m *polyMetrics, model string, now time.Time) {
+// requests, queue, and how full its window is while it runs. off is its
+// clock ahead of ours.
+func applyPoly(e *engine, v *Engine, m *polyMetrics, model string, off time.Duration) {
 	if m.Engine != nil && m.Engine.Version != "" && v.Version == "" {
 		v.Version = short(m.Engine.Version)
 	}
-	v.Totals = polyTotals(m, now)
-	e.engineRecs = polyRequests(m, model, now)
+	v.Totals = polyTotals(m, off)
+	e.engineRecs = polyRequests(m, model, off)
 	e.queued = intp(m.Live.Queued)
 	if m.Live.State == "reading" || m.Live.State == "generating" {
 		used := num(m.Live.PromptTokens) + num(m.Live.Generated)
@@ -263,23 +321,87 @@ func applyPoly(e *engine, v *Engine, m *polyMetrics, model string, now time.Time
 	}
 }
 
-// frontRequests are the front's records of its last requests (start, model,
-// effort, budget), on our clock: its own runs ahead or behind ours.
-func frontRequests(sw swapAnswer, now time.Time) []Request {
-	var off time.Duration
-	if sw.Now != nil {
-		off = skew(ptr(*sw.Now/1000), now)
-	}
+// frontRequests are the front's records of its last requests, on our clock
+// (its own runs off ahead of ours), each known by the start it gave. With
+// LocalAI's request timings, a record that has prompt_ms and decode_ms is
+// timed, and its speeds count; one cut off (complete false) or failed is
+// kept with its counts and never counted.
+func frontRequests(sw swapAnswer, off time.Duration) []Request {
 	var out []Request
 	for _, r := range sw.Requests {
 		if r.Start == nil {
 			continue
 		}
-		q := Request{Source: SourceFront, Model: deref(r.Model), Start: time.UnixMilli(int64(*r.Start)).Add(-off),
-			Effort: finish(deref(r.Effort)), Budget: intp(r.Budget)}
+		model := deref(r.Model)
+		q := Request{Source: SourceFront, Model: model, Start: msTime(*r.Start, off), Effort: finish(deref(r.Effort)), Budget: intp(r.Budget),
+			Prompt: intp(r.Prompt), Cached: intp(r.Cached), Output: intp(r.Output), PromptMs: atLeast0(r.PromptMs), DecodeMs: atLeast0(r.DecodeMs),
+			Finish: finish(deref(r.Finish)), Incomplete: r.Complete != nil && !*r.Complete,
+			key: "front|" + strconv.FormatFloat(*r.Start, 'f', -1, 64) + "|" + model}
+		if r.End != nil {
+			end := msTime(*r.End, off)
+			q.End = &end
+		}
+		if ms := atLeast0(r.FirstMs); ms != nil {
+			q.TTFT = fin(round(*ms/1000, 3))
+			q.firstToken = q.Start.Add(time.Duration(*ms * float64(time.Millisecond)))
+		}
+		if q.Prompt != nil && *q.Prompt > 0 && q.Cached != nil {
+			q.CacheHit = fin(round(100*float64(*q.Cached)/float64(*q.Prompt), 1))
+		}
+		failed := r.Status != nil && *r.Status >= 400
+		if q.End != nil && q.timed() && !q.Incomplete && !failed {
+			read := r.Prompt
+			if r.Prompt != nil && r.Cached != nil {
+				read = ptr(max(0, *r.Prompt-*r.Cached))
+			}
+			q.Prefill, q.Decode = perSecond(read, q.PromptMs), perSecond(r.Output, q.DecodeMs)
+			if tps := atLeast0(r.PromptTPS); tps != nil {
+				q.Prefill = fin(round(*tps, 1))
+			}
+			if tps := atLeast0(r.DecodeTPS); tps != nil {
+				q.Decode = fin(round(*tps, 1))
+			}
+			if read != nil && *q.PromptMs > 0 {
+				q.readTok, q.readSec = *read, *q.PromptMs/1000
+			}
+			if r.Output != nil && *q.DecodeMs > 0 {
+				q.outTok, q.outSec = *r.Output, *q.DecodeMs/1000
+			}
+		}
 		out = append(out, q)
 	}
 	return out
+}
+
+// frontTotalsOf are the front's totals on our clock. The lifetime means
+// come from those of the timed requests (Totals.Timed), never from all of
+// them: a request without timings adds tokens and no time.
+func frontTotalsOf(t *frontTotals, off time.Duration) *Totals {
+	if t == nil {
+		return nil
+	}
+	out := &Totals{Requests: int64p(t.Requests), PromptTokens: int64p(t.Prompt), CachedTokens: int64p(t.Cached), OutputTokens: int64p(t.Output),
+		PromptSeconds: secs(t.PromptMs), DecodeSeconds: secs(t.DecodeMs)}
+	if t.Prompt != nil && t.Cached != nil {
+		out.ReadTokens = int64p(ptr(max(0, *t.Prompt-*t.Cached)))
+	}
+	if t.Since != nil && *t.Since > 0 {
+		s := msTime(*t.Since, off)
+		out.Since = &s
+	}
+	if d := t.Timed; d != nil {
+		out.Timed = &TimedTotals{Requests: int64p(d.Requests), PromptTokens: int64p(d.Prompt), CachedTokens: int64p(d.Cached),
+			OutputTokens: int64p(d.Output), PromptSeconds: secs(d.PromptMs), DecodeSeconds: secs(d.DecodeMs)}
+	}
+	return out
+}
+
+// atLeast0 is a figure that can't be negative, or nil.
+func atLeast0(p *float64) *float64 {
+	if p == nil || *p < 0 || math.IsNaN(*p) || math.IsInf(*p, 0) {
+		return nil
+	}
+	return p
 }
 
 func deref(s *string) string {

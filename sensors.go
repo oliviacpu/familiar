@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"math"
 	"sort"
@@ -150,6 +151,7 @@ type agent struct {
 	aiStopped bool
 	liveAt    time.Time
 	liveBusy  bool
+	liveErr   string
 	sessErr   string
 
 	// The last reading and how sending it went, for the menu. mu guards them:
@@ -228,10 +230,10 @@ func (a *agent) report(ctx context.Context, r Reading) (int, error) {
 	}
 	a.mu.Unlock()
 	if r.AI != nil && err == nil {
-		a.publishAI()
+		a.publishAI(ctx)
 	}
 	if r.AISessions != nil && err == nil {
-		a.publishSessions(r.AISessions)
+		a.publishSessions(ctx, r.AISessions)
 	}
 	return len(out), err
 }
@@ -261,8 +263,9 @@ func (a *agent) aiSnapshot() *ai.Snapshot {
 
 // publishAI sends the model servers' snapshot to familiar/<id>/ai
 // (retained, QoS 1), at most every aiEvery: one asked for sooner goes when
-// that's up. Only the MQTT transport has topics.
-func (a *agent) publishAI() {
+// that's up. It waits for the broker no longer than ctx allows (a reading's
+// tick). Only the MQTT transport has topics.
+func (a *agent) publishAI(ctx context.Context) {
 	t, ok := a.transport.(topics)
 	if !ok {
 		return
@@ -278,7 +281,7 @@ func (a *agent) publishAI() {
 				a.aiMu.Lock()
 				a.aiTimer = nil
 				a.aiMu.Unlock()
-				a.publishAI()
+				a.publishAI(context.Background())
 			})
 		}
 		a.aiMu.Unlock()
@@ -291,37 +294,46 @@ func (a *agent) publishAI() {
 	}
 	a.aiSentAt = time.Now()
 	a.aiMu.Unlock()
-	payload, _ := json.Marshal(s)
-	err := t.publishTopic("ai", payload, true, 1)
+	err := sendJSON(ctx, t, "ai", s, true, 1)
 	a.aiMu.Lock()
 	defer a.aiMu.Unlock()
-	if err != nil && err.Error() != a.aiErr {
-		log.Printf("sending the model servers' snapshot: %v", err)
-	}
-	a.aiErr = ""
-	if err != nil {
-		a.aiErr = err.Error()
-	}
+	logOnce(&a.aiErr, "sending the model servers' snapshot", err)
 }
 
 // publishSessions sends the harnesses' conversations to
-// familiar/<id>/ai/sessions (retained, QoS 1), with each reading. Only the
-// MQTT transport has topics.
-func (a *agent) publishSessions(s *ai.Sessions) {
+// familiar/<id>/ai/sessions (retained, QoS 1), with each reading, waiting
+// no longer than ctx allows. Only the MQTT transport has topics.
+func (a *agent) publishSessions(ctx context.Context, s *ai.Sessions) {
 	t, ok := a.transport.(topics)
 	if !ok {
 		return
 	}
-	payload, _ := json.Marshal(s)
-	err := t.publishTopic("ai/sessions", payload, true, 1)
+	err := sendJSON(ctx, t, "ai/sessions", s, true, 1)
 	a.aiMu.Lock()
 	defer a.aiMu.Unlock()
-	if err != nil && err.Error() != a.sessErr {
-		log.Printf("sending the harnesses' conversations: %v", err)
-	}
-	a.sessErr = ""
+	logOnce(&a.sessErr, "sending the harnesses' conversations", err)
+}
+
+// sendJSON publishes v as JSON, or nothing at all when it can't be JSON (a
+// NaN somewhere): an empty retained message in its place would wipe the
+// topic.
+func sendJSON(ctx context.Context, t topics, sub string, v any, retained bool, qos byte) error {
+	payload, err := json.Marshal(v)
 	if err != nil {
-		a.sessErr = err.Error()
+		return fmt.Errorf("it can't be sent as JSON: %w", err)
+	}
+	return t.publishTopic(ctx, sub, payload, retained, qos)
+}
+
+// logOnce logs err unless it's the one last logged under last, and keeps it
+// there; nil clears it. a.aiMu must be held.
+func logOnce(last *string, what string, err error) {
+	if err != nil && err.Error() != *last {
+		log.Printf("%s: %v", what, err)
+	}
+	*last = ""
+	if err != nil {
+		*last = err.Error()
 	}
 }
 
@@ -338,16 +350,17 @@ func (a *agent) stopAI() {
 
 // publishLive hears each sample while an engine is busy (ai.Collector.Run).
 // It sends familiar/<id>/ai/live (QoS 0, not retained) at most once a
-// second while any engine is busy, and once more when none is; and when a
-// request ends, the snapshot. It never waits for the broker: it's called
-// from the collector's reads.
+// second while any engine is busy, once more when none is, and whenever a
+// request ends, with that request; and when a request ends, the snapshot,
+// which by then has it. It never waits for the broker: it's called from the
+// collector's reads.
 func (a *agent) publishLive(u ai.LiveUpdate) {
 	if u.Ended != nil {
-		go a.publishAI()
+		go a.publishAI(context.Background())
 	}
 	msg, busy := liveMessage(a.aiSnapshot(), &u)
 	a.aiMu.Lock()
-	send := (busy && time.Since(a.liveAt) >= 900*time.Millisecond) || (!busy && a.liveBusy)
+	send := u.Ended != nil || (busy && time.Since(a.liveAt) >= 900*time.Millisecond) || (!busy && a.liveBusy)
 	if send {
 		a.liveAt, a.liveBusy = time.Now(), busy
 	}
@@ -356,8 +369,14 @@ func (a *agent) publishLive(u ai.LiveUpdate) {
 		return
 	}
 	if t, ok := a.transport.(topics); ok {
-		payload, _ := json.Marshal(msg)
-		go func() { _ = t.publishTopic("ai/live", payload, false, 0) }()
+		payload, err := json.Marshal(msg)
+		if err != nil {
+			a.aiMu.Lock()
+			logOnce(&a.liveErr, "sending what the model servers are doing", fmt.Errorf("it can't be sent as JSON: %w", err))
+			a.aiMu.Unlock()
+		} else {
+			go func() { _ = t.publishTopic(context.Background(), "ai/live", payload, false, 0) }()
+		}
 	}
 	if a.refresh != nil {
 		a.refresh()

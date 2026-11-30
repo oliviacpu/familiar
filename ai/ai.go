@@ -130,6 +130,28 @@ type engine struct {
 	book       rateBook
 	engineRecs []Request // the engine's own records (PolyStrata)
 	queued     *int
+	skew       *time.Duration // its clock ahead of ours, once known
+	out        []LiveUpdate   // what onLive hears once this read's view is stored
+}
+
+// skewMoves is how far a server's clock, read against ours, may move before
+// it's taken as set again rather than as a read's latency.
+const skewMoves = 2 * time.Second
+
+// skewOf is how far ahead of ours the engine's clock runs: from the first
+// answer that gives its time (epoch seconds), and again only when that moves
+// by more than skewMoves. Each read's latency moves the estimate a little,
+// and times taken from the server's clock must not move with it.
+func (e *engine) skewOf(theirs *float64, now time.Time) time.Duration {
+	if theirs != nil && *theirs > 0 {
+		if est := skew(theirs, now); e.skew == nil || (est-*e.skew).Abs() > skewMoves {
+			e.skew = &est
+		}
+	}
+	if e.skew == nil {
+		return 0
+	}
+	return *e.skew
 }
 
 func (c *Collector) newEngine(ec EngineConfig, cl *client) *engine {
@@ -138,7 +160,7 @@ func (c *Collector) newEngine(ec EngineConfig, cl *client) *engine {
 		e.samp = newSampler(c.poll, "llama-server")
 	}
 	if ec.Kind == KindSwap {
-		e.front.used = map[int64]bool{}
+		e.front.used = map[string]time.Time{}
 		e.samp.onEnd = func(r *Request) {
 			// The front saw the request arrive: its effort, and its start if the sampler missed it.
 			rows := []Request{*r}
@@ -380,11 +402,26 @@ func (c *Collector) isNotRouter(ec EngineConfig) bool {
 
 var errUnexpected = errors.New("unexpected answer")
 
-// refresh reads one engine and publishes what it found. It returns when the
-// engine should next be read.
+// refresh reads one engine and publishes what it found, then tells onLive
+// what happened during the read: only once the view is stored, so a
+// snapshot taken when a request ends has it. It returns when the engine
+// should next be read.
 func (c *Collector) refresh(ctx context.Context, e *engine, onLive func(LiveUpdate)) time.Duration {
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	next := c.read(ctx, e, onLive)
+	out := e.out
+	e.out = nil
+	e.mu.Unlock()
+	if onLive != nil {
+		for _, u := range out {
+			onLive(u)
+		}
+	}
+	return next
+}
+
+// read is refresh's read, with e.mu held.
+func (c *Collector) read(ctx context.Context, e *engine, onLive func(LiveUpdate)) time.Duration {
 	if e.cfg.Kind == KindRouter {
 		return c.refreshRouter(ctx, e, onLive)
 	}
@@ -395,7 +432,7 @@ func (c *Collector) refresh(ctx context.Context, e *engine, onLive func(LiveUpda
 			v := Engine{Name: e.cfg.Name, Kind: e.cfg.Kind, URL: e.cl.url(), State: StateOff, Note: e.hermes.gone}
 			e.verified = false
 			c.dropChild(e, now, onLive)
-			c.offline(e, &v, now)
+			c.offline(e, &v, now, onLive)
 			return c.idle
 		}
 	}
@@ -406,7 +443,7 @@ func (c *Collector) refresh(ctx context.Context, e *engine, onLive func(LiveUpda
 			e.verified, e.logged, e.list = true, false, l
 		case unreachable:
 			v.Note = "not answering"
-			c.offline(e, &v, now)
+			c.offline(e, &v, now, onLive)
 			return c.idle
 		case mismatched:
 			if !e.logged {
@@ -414,7 +451,7 @@ func (c *Collector) refresh(ctx context.Context, e *engine, onLive func(LiveUpda
 				e.logged = true
 			}
 			v.Note = "doesn't answer like " + e.cfg.Kind
-			c.offline(e, &v, now)
+			c.offline(e, &v, now, onLive)
 			return c.reprobe
 		}
 	}
@@ -437,7 +474,7 @@ func (c *Collector) refresh(ctx context.Context, e *engine, onLive func(LiveUpda
 			c.dropChild(e, now, onLive)
 		}
 		v = Engine{Name: e.cfg.Name, Kind: e.cfg.Kind, URL: e.cl.url(), State: StateOff, Note: "not answering"}
-		c.offline(e, &v, now)
+		c.offline(e, &v, now, onLive)
 		return c.idle
 	}
 	e.seenAt = now
@@ -446,11 +483,15 @@ func (c *Collector) refresh(ctx context.Context, e *engine, onLive func(LiveUpda
 	return next
 }
 
+// serverName is what an engine's live note calls it when it doesn't answer.
+var serverName = map[string]string{KindSwap: "the front", KindLlama: "llama-server", KindLlamaRouter: "Hermes's llama.cpp"}
+
 // offline publishes an engine that isn't answering, keeping its last
-// requests and speeds.
-func (c *Collector) offline(e *engine, v *Engine, now time.Time) {
+// requests and speeds; a request it was running shows no more, and ends,
+// cut off, if it stays down (sampler.miss).
+func (c *Collector) offline(e *engine, v *Engine, now time.Time, onLive func(LiveUpdate)) {
 	if e.samp != nil {
-		e.samp.observe(now, nil, "")
+		c.live(e, now, e.samp.down(now, serverName[e.cfg.Kind]), onLive)
 	}
 	c.finishView(e, v, now)
 	v.Busy = false
@@ -462,7 +503,13 @@ func (c *Collector) offline(e *engine, v *Engine, now time.Time) {
 // router's records count for an engine that reports nothing live itself
 // (Ollama), and for one that does once they carry the reply's timings.
 func (c *Collector) finishView(e *engine, v *Engine, now time.Time) {
-	bySource := map[string][]Request{SourceFront: e.front.requests}
+	var frontDone []Request // a request still running is no record yet; withEffort matches all of them
+	for _, q := range e.front.requests {
+		if q.End != nil {
+			frontDone = append(frontDone, q)
+		}
+	}
+	bySource := map[string][]Request{SourceFront: frontDone}
 	c.mu.Lock()
 	r := c.routed
 	c.mu.Unlock()
@@ -491,14 +538,17 @@ func (c *Collector) finishView(e *engine, v *Engine, now time.Time) {
 	for _, q := range recs {
 		e.book.record(now, q)
 	}
+	for _, q := range e.front.requests {
+		e.book.record(now, q)
+	}
 	bySource[SourceEngine] = recs
 	if recent := best(now, bySource); len(recent) > 0 {
 		v.Recent = append([]Request(nil), recent[:min(len(recent), keepRequests)]...)
 		v.Last = &v.Recent[0]
 	}
 	v.Rates = engineRates(now, v.Last, &e.book, v.Totals)
-	for k := range e.front.used {
-		if now.Sub(time.UnixMilli(k)) > meanWindow {
+	for k, at := range e.front.used {
+		if now.Sub(at) > meanWindow {
 			delete(e.front.used, k)
 		}
 	}
@@ -508,12 +558,15 @@ func (c *Collector) finishView(e *engine, v *Engine, now time.Time) {
 	}
 }
 
-// observe gives the sampler one read of the engine's slot, and tells onLive
-// while a request runs and when it ends.
-func (c *Collector) observe(e *engine, now time.Time, sl *slot, model string, onLive func(LiveUpdate)) {
-	c.live(e, now, e.samp.observe(now, sl, model), onLive)
+// observe gives the sampler one read of the engine's slot, taken at at
+// (when the answer arrived), and tells onLive while a request runs and when
+// it ends.
+func (c *Collector) observe(e *engine, at time.Time, sl *slot, model string, onLive func(LiveUpdate)) {
+	c.live(e, at, e.samp.observe(at, sl, model), onLive)
 }
 
+// live keeps what onLive hears about a sample: refresh tells it once the
+// read's view is stored.
 func (c *Collector) live(e *engine, now time.Time, ended *Request, onLive func(LiveUpdate)) {
 	if ended != nil {
 		e.book.record(now, *ended)
@@ -527,7 +580,7 @@ func (c *Collector) live(e *engine, now time.Time, ended *Request, onLive func(L
 		q := *ended
 		u.Ended = &q
 	}
-	onLive(u)
+	e.out = append(e.out, u)
 }
 
 // next is when an engine should be read again: soon while it's busy and for

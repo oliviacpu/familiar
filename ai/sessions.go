@@ -245,7 +245,7 @@ func withContext(used, window *int) *Context {
 	}
 	c := &Context{Used: used, Window: window}
 	if used != nil && window != nil && *window > 0 {
-		c.Fill = ptr(round(float64(*used)/float64(*window)*100, 1))
+		c.Fill = fin(round(float64(*used)/float64(*window)*100, 1))
 	}
 	return c
 }

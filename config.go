@@ -76,8 +76,15 @@ func (c Config) aiSessions() bool {
 }
 
 func (c Config) aiConfig() ai.Config {
-	return ai.Config{Engines: c.AIEngines, Probe: c.aiProbe(), Poll: time.Duration(c.AIPollSeconds) * time.Second,
+	return ai.Config{Engines: c.AIEngines, Probe: c.aiProbe(), Poll: time.Duration(c.aiPoll()) * time.Second,
 		Sessions: c.aiSessions(), Logf: log.Printf}
+}
+
+// aiPoll is how often, in seconds, a busy server is read: ai_poll_seconds,
+// kept to 1 to 5 (validateAI warns when it isn't). Faster would slow the
+// server; slower would miss short requests.
+func (c Config) aiPoll() int {
+	return min(max(c.AIPollSeconds, minAIPoll), maxAIPoll)
 }
 
 // secret is a password. Printing it (or a Config holding it, with %v or %+v)
@@ -97,6 +104,8 @@ const (
 	defaultBusyGPU     = 20
 	defaultBusySamples = 4 // with a 30 s interval, busy means busy for the last two minutes
 	defaultAIPoll      = 1
+	minAIPoll          = 1
+	maxAIPoll          = 5
 )
 
 func configPath() string {
@@ -276,7 +285,7 @@ func withDefaults(cfg Config) Config {
 	if cfg.MQTTUser == "" {
 		cfg.MQTTUser = cfg.DeviceID // so a broker ACL can give each user the topics named after it
 	}
-	if cfg.AIPollSeconds <= 0 {
+	if cfg.AIPollSeconds == 0 {
 		cfg.AIPollSeconds = defaultAIPoll
 	}
 	return cfg
@@ -325,16 +334,32 @@ func (c Config) validate() error {
 	return nil
 }
 
-// validateAI checks the model-server settings. Its errors leave addresses
-// out, in case one holds a password.
+// validateAI checks the model-server settings, and says everything wrong
+// with them. Its errors leave addresses out, in case one holds a password.
 func (c Config) validateAI() error {
+	engines := ai.CheckEngines(c.AIEngines)
 	if c.aiEnginesErr != "" {
-		return errors.New(c.aiEnginesErr)
+		engines = errors.New(c.aiEnginesErr)
 	}
-	if err := ai.CheckEngines(c.AIEngines); err != nil {
-		return err
+	var msgs []string
+	for _, err := range []error{engines, c.checkPoll(), checkDashboard(c.AIDashboardURL)} {
+		if err != nil {
+			msgs = append(msgs, err.Error())
+		}
 	}
-	return checkDashboard(c.AIDashboardURL)
+	if len(msgs) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(msgs, "; "))
+}
+
+// checkPoll says when ai_poll_seconds is outside 1 to 5, and what's used
+// instead. 0 is unset.
+func (c Config) checkPoll() error {
+	if p := c.AIPollSeconds; p != 0 && (p < minAIPoll || p > maxAIPoll) {
+		return fmt.Errorf("ai_poll_seconds %d is outside %d to %d: reading busy servers every %d s", p, minAIPoll, maxAIPoll, c.aiPoll())
+	}
+	return nil
 }
 
 func checkDashboard(raw string) error {
