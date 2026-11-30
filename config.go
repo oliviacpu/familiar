@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/oliviacpu/familiar/ai"
 )
 
 // Config is what familiar needs to report. It lives in the user's config
@@ -44,9 +47,27 @@ type Config struct {
 	Disks []string `json:"disks,omitempty"`
 	// AutoUpdate: install new releases by itself. On unless set to false.
 	AutoUpdate *bool `json:"auto_update,omitempty"`
+
+	// Local model servers (package ai). AI: report them, on unless false.
+	// AIProbe: also look on the known loopback ports (Ollama, the fronts), on
+	// unless false. AIEngines: servers to read besides those.
+	AI             *bool             `json:"ai,omitempty"`
+	AIProbe        *bool             `json:"ai_probe,omitempty"`
+	AIEngines      []ai.EngineConfig `json:"ai_engines,omitempty"`
+	AISessions     *bool             `json:"ai_sessions,omitempty"`
+	AIPollSeconds  int               `json:"ai_poll_seconds,omitempty"` // how often a busy engine is read
+	AIDashboardURL string            `json:"ai_dashboard_url,omitempty"`
+
+	aiEnginesErr string // FAMILIAR_AI_ENGINES couldn't be read
 }
 
 func (c Config) autoUpdate() bool { return c.AutoUpdate == nil || *c.AutoUpdate }
+func (c Config) aiOn() bool       { return c.AI == nil || *c.AI }
+func (c Config) aiProbe() bool    { return c.AIProbe == nil || *c.AIProbe }
+
+func (c Config) aiConfig() ai.Config {
+	return ai.Config{Engines: c.AIEngines, Probe: c.aiProbe(), Poll: time.Duration(c.AIPollSeconds) * time.Second, Logf: log.Printf}
+}
 
 // secret is a password. Printing it (or a Config holding it, with %v or %+v)
 // shows a placeholder; JSON still saves it.
@@ -64,6 +85,7 @@ const (
 	defaultBusyCPU     = 25
 	defaultBusyGPU     = 20
 	defaultBusySamples = 4 // with a 30 s interval, busy means busy for the last two minutes
+	defaultAIPoll      = 1
 )
 
 func configPath() string {
@@ -159,9 +181,8 @@ func applyEnv(cfg *Config, getenv func(string) string) {
 	if v := getenv("FAMILIAR_DISK"); v != "" {
 		cfg.DiskPath = v
 	}
-	if v := strings.ToLower(getenv("FAMILIAR_AUTO_UPDATE")); v != "" {
-		on := v != "0" && v != "false" && v != "no" && v != "off"
-		cfg.AutoUpdate = &on
+	if v := getenv("FAMILIAR_AUTO_UPDATE"); v != "" {
+		cfg.AutoUpdate = envOn(v)
 	}
 	if v := getenv("FAMILIAR_DISKS"); v != "" {
 		cfg.Disks = nil
@@ -171,6 +192,49 @@ func applyEnv(cfg *Config, getenv func(string) string) {
 			}
 		}
 	}
+	if v := getenv("FAMILIAR_AI"); v != "" {
+		cfg.AI = envOn(v)
+	}
+	if v := getenv("FAMILIAR_AI_PROBE"); v != "" {
+		cfg.AIProbe = envOn(v)
+	}
+	if v := getenv("FAMILIAR_AI_SESSIONS"); v != "" {
+		cfg.AISessions = envOn(v)
+	}
+	if v := getenv("FAMILIAR_AI_ENGINES"); v != "" {
+		cfg.AIEngines, cfg.aiEnginesErr = parseAIEngines(v)
+	}
+	if v, err := strconv.Atoi(getenv("FAMILIAR_AI_POLL_SECONDS")); err == nil && v > 0 {
+		cfg.AIPollSeconds = v
+	}
+	if v := getenv("FAMILIAR_AI_DASHBOARD_URL"); v != "" {
+		cfg.AIDashboardURL = trimURL(v)
+	}
+}
+
+func envOn(v string) *bool {
+	v = strings.ToLower(strings.TrimSpace(v))
+	on := v != "0" && v != "false" && v != "no" && v != "off"
+	return &on
+}
+
+// parseAIEngines reads FAMILIAR_AI_ENGINES: name=kind@url, comma-separated,
+// e.g. ollama=ollama@http://127.0.0.1:11434. The error leaves the entries out,
+// in case one holds a password.
+func parseAIEngines(v string) ([]ai.EngineConfig, string) {
+	var out []ai.EngineConfig
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimSpace(item); item == "" {
+			continue
+		}
+		name, rest, ok1 := strings.Cut(item, "=")
+		kind, u, ok2 := strings.Cut(rest, "@")
+		if !ok1 || !ok2 {
+			return nil, "FAMILIAR_AI_ENGINES: each entry is name=kind@url, e.g. ollama=ollama@http://127.0.0.1:11434"
+		}
+		out = append(out, ai.EngineConfig{Name: strings.TrimSpace(name), Kind: strings.TrimSpace(kind), URL: strings.TrimSpace(u)})
+	}
+	return out, ""
 }
 
 func withDefaults(cfg Config) Config {
@@ -201,6 +265,9 @@ func withDefaults(cfg Config) Config {
 	if cfg.MQTTUser == "" {
 		cfg.MQTTUser = cfg.DeviceID // so a broker ACL can give each user the topics named after it
 	}
+	if cfg.AIPollSeconds <= 0 {
+		cfg.AIPollSeconds = defaultAIPoll
+	}
 	return cfg
 }
 
@@ -229,6 +296,9 @@ func defaultDisk(goos string) string {
 }
 
 func (c Config) validate() error {
+	if err := c.validateAI(); err != nil {
+		return err
+	}
 	if c.MQTTURL != "" {
 		if err := checkMQTTURL(c.MQTTURL); err != nil {
 			return err
@@ -240,6 +310,27 @@ func (c Config) validate() error {
 	}
 	if c.URL == "" || c.WebhookID == "" {
 		return fmt.Errorf("not set up yet: run familiar setup (settings file: %s)", configPath())
+	}
+	return nil
+}
+
+// validateAI checks the model-server settings. Its errors leave addresses
+// out, in case one holds a password.
+func (c Config) validateAI() error {
+	if c.aiEnginesErr != "" {
+		return errors.New(c.aiEnginesErr)
+	}
+	if err := ai.CheckEngines(c.AIEngines); err != nil {
+		return err
+	}
+	if c.AIDashboardURL != "" {
+		u, err := url.Parse(c.AIDashboardURL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return errors.New("ai_dashboard_url should look like http://monochrome:7788")
+		}
+		if u.User != nil {
+			return errors.New("ai_dashboard_url must not hold a user or password")
+		}
 	}
 	return nil
 }
