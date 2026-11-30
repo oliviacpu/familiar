@@ -112,7 +112,8 @@ func buildSensors(r Reading, act *activity, cfg Config) []Sensor {
 		}
 		out = append(out, s)
 	}
-	return append(out, aiSensors(r.AI)...)
+	out = append(out, aiSensors(r.AI)...)
+	return append(out, harnessSensors(r.AISessions)...)
 }
 
 // transport carries readings to Home Assistant: the mobile_app webhook
@@ -149,6 +150,7 @@ type agent struct {
 	aiStopped bool
 	liveAt    time.Time
 	liveBusy  bool
+	sessErr   string
 
 	// The last reading and how sending it went, for the menu. mu guards them:
 	// the menu first reads them while the loop is already reporting.
@@ -198,7 +200,7 @@ func (a *agent) tick(ctx context.Context, prime time.Duration) (int, error) {
 	}
 	r := a.collector.Read(ctx)
 	if a.ai != nil {
-		r.AI = a.ai.Snapshot()
+		r.AI, r.AISessions = a.ai.Snapshot(), a.ai.Sessions()
 	}
 	return a.report(ctx, r)
 }
@@ -227,6 +229,9 @@ func (a *agent) report(ctx context.Context, r Reading) (int, error) {
 	a.mu.Unlock()
 	if r.AI != nil && err == nil {
 		a.publishAI()
+	}
+	if r.AISessions != nil && err == nil {
+		a.publishSessions(r.AISessions)
 	}
 	return len(out), err
 }
@@ -296,6 +301,27 @@ func (a *agent) publishAI() {
 	a.aiErr = ""
 	if err != nil {
 		a.aiErr = err.Error()
+	}
+}
+
+// publishSessions sends the harnesses' conversations to
+// familiar/<id>/ai/sessions (retained, QoS 1), with each reading. Only the
+// MQTT transport has topics.
+func (a *agent) publishSessions(s *ai.Sessions) {
+	t, ok := a.transport.(topics)
+	if !ok {
+		return
+	}
+	payload, _ := json.Marshal(s)
+	err := t.publishTopic("ai/sessions", payload, true, 1)
+	a.aiMu.Lock()
+	defer a.aiMu.Unlock()
+	if err != nil && err.Error() != a.sessErr {
+		log.Printf("sending the harnesses' conversations: %v", err)
+	}
+	a.sessErr = ""
+	if err != nil {
+		a.sessErr = err.Error()
 	}
 }
 

@@ -309,3 +309,94 @@ func TestLiveMessage(t *testing.T) {
 		t.Error("idle read as busy")
 	}
 }
+
+func aiSessions(state string) *ai.Sessions {
+	at := time.Date(2026, 11, 30, 15, 0, 1, 0, time.UTC)
+	s := &ai.Sessions{V: 1, At: at, Harnesses: []ai.Harness{
+		{Name: ai.HarnessHermes, Active: 2, Subagents: 1, Recent: 23, Session: "h1", Model: qwen,
+			Context: &ai.Context{Window: ip(65536), Used: ip(38315), Fill: f(58.46)}},
+		{Name: ai.HarnessOpenCode, Recent: 3},
+		{Name: ai.HarnessClaudeLocal, Active: 1, Recent: 1, Session: "c1", Model: "bonsai-2.5-27b", Context: &ai.Context{Used: ip(28707)}},
+	}, Sessions: []ai.Session{{Harness: ai.HarnessHermes, ID: "h1", Updated: at, Active: true}}}
+	switch state {
+	case "idle":
+		s.Harnesses[0] = ai.Harness{Name: ai.HarnessHermes, Recent: 23}
+	case "error":
+		s.Harnesses[1].Error = "opencode.db: database is locked"
+	}
+	return s
+}
+
+// Each harness whose store is here gets its sessions sensor, and its
+// latest active session's context while it has one; one whose store can't
+// be read is unknown, with why.
+func TestHarnessSensors(t *testing.T) {
+	ss := harnessSensors(aiSessions("busy"))
+	got := byID(ss)
+	want := []string{"ai_harness_hermes_sessions", "ai_harness_hermes_context_used", "ai_harness_hermes_context_fill",
+		"ai_harness_opencode_sessions", "ai_harness_claude_local_sessions", "ai_harness_claude_local_context_used"}
+	if len(got) != len(want) || len(ss) != len(want) {
+		t.Errorf("%d sensors: %+v", len(ss), got)
+	}
+	for _, id := range want {
+		if _, ok := got[id]; !ok {
+			t.Errorf("missing %s", id)
+		}
+	}
+	type spec struct {
+		name, unit, stateClass, icon string
+		state                        any
+	}
+	for id, w := range map[string]spec{
+		"ai_harness_hermes_sessions":           {"Hermes sessions", "sessions", "measurement", "mdi:forum", 2},
+		"ai_harness_hermes_context_used":       {"Hermes context used", "tokens", "measurement", "mdi:text-box", 38315},
+		"ai_harness_hermes_context_fill":       {"Hermes context fill", "%", "measurement", "mdi:gauge", 58.5},
+		"ai_harness_opencode_sessions":         {"OpenCode sessions", "sessions", "measurement", "mdi:forum", 0},
+		"ai_harness_claude_local_sessions":     {"claude-local sessions", "sessions", "measurement", "mdi:forum", 1},
+		"ai_harness_claude_local_context_used": {"claude-local context used", "tokens", "measurement", "mdi:text-box", 28707},
+	} {
+		s := got[id]
+		if (spec{s.Name, s.Unit, s.StateClass, s.Icon, s.State}) != w || s.Type != "sensor" || !haID.MatchString(id) {
+			t.Errorf("%s: %+v", id, s)
+		}
+	}
+	if a := got["ai_harness_hermes_sessions"].Attributes; !reflect.DeepEqual(a, map[string]any{"sessions_24h": 23, "subagents_active": 1, "model": qwen}) {
+		t.Errorf("attributes: %v", a)
+	}
+	if a := got["ai_harness_hermes_context_used"].Attributes; a["window"] != 65536 {
+		t.Errorf("context attributes: %v", a)
+	}
+	if got["ai_harness_claude_local_context_used"].Attributes != nil {
+		t.Error("a window nobody set")
+	}
+
+	got = byID(harnessSensors(aiSessions("error")))
+	if s := got["ai_harness_opencode_sessions"]; s.State != nil || s.Attributes["error"] != "opencode.db: database is locked" {
+		t.Errorf("unreadable: %+v", s)
+	}
+	got = byID(harnessSensors(aiSessions("idle")))
+	if _, ok := got["ai_harness_hermes_context_used"]; ok || got["ai_harness_hermes_sessions"].State != 0 {
+		t.Errorf("idle: %+v", got)
+	}
+	if harnessSensors(nil) != nil || len(harnessSensors(&ai.Sessions{Harnesses: []ai.Harness{{Name: "other"}}})) != 0 {
+		t.Error("sensors without harnesses")
+	}
+
+	// In the reading, after the engines', and with the same look whatever the state.
+	r := Reading{CPU: 1, AI: aiSnap("idle"), AISessions: aiSessions("busy")}
+	all := buildSensors(r, nil, withDefaults(Config{}))
+	if last := all[len(all)-1]; last.UniqueID != "ai_harness_claude_local_context_used" {
+		t.Errorf("last sensor: %s", last.UniqueID)
+	}
+	type look struct{ name, icon, unit, stateClass string }
+	first := map[string]look{}
+	for _, st := range []string{"busy", "idle", "error"} {
+		for _, s := range harnessSensors(aiSessions(st)) {
+			l := look{s.Name, s.Icon, s.Unit, s.StateClass}
+			if was, ok := first[s.UniqueID]; ok && was != l {
+				t.Errorf("%s in %s: %+v, was %+v", s.UniqueID, st, l, was)
+			}
+			first[s.UniqueID] = l
+		}
+	}
+}

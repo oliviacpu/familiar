@@ -28,6 +28,7 @@ type Reading struct {
 	Battery           *float64
 	Charging          *bool
 	AI                *ai.Snapshot // the model servers, as the background collector last saw them
+	AISessions        *ai.Sessions // the harnesses' conversations, likewise
 }
 
 type collector struct {

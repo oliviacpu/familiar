@@ -274,6 +274,55 @@ func routerSensors(r ai.Router) []Sensor {
 	return out
 }
 
+// aiHarnessName is what Home Assistant calls each agent harness.
+var aiHarnessName = map[string]string{ai.HarnessHermes: "Hermes", ai.HarnessOpenCode: "OpenCode", ai.HarnessClaudeLocal: "claude-local"}
+
+// harnessSensors are the agent harnesses' (package ai, sessions.go): a fixed
+// three per harness whose store is on this computer, ai_harness_<name>. How
+// many sessions are active, and the latest one's context. A harness whose
+// store couldn't be read shows unknown, with the error. Each session's
+// detail goes to familiar/<id>/ai/sessions, not here.
+func harnessSensors(s *ai.Sessions) []Sensor {
+	if s == nil {
+		return nil
+	}
+	var out []Sensor
+	for _, h := range s.Harnesses {
+		name, ok := aiHarnessName[h.Name]
+		if !ok {
+			continue
+		}
+		id := "ai_harness_" + h.Name
+		attrs := map[string]any{"sessions_24h": h.Recent, "subagents_active": h.Subagents}
+		if h.Model != "" {
+			attrs["model"] = h.Model
+		}
+		var state any = h.Active
+		if h.Error != "" {
+			state, attrs["error"] = nil, h.Error
+		}
+		out = append(out, Sensor{UniqueID: id + "_sessions", Type: "sensor", Name: name + " sessions", Icon: "mdi:forum",
+			State: state, Unit: "sessions", StateClass: "measurement", Attributes: attrs})
+		c := h.Context
+		if c == nil {
+			continue
+		}
+		if c.Used != nil {
+			var a map[string]any
+			if c.Window != nil {
+				a = map[string]any{"window": *c.Window}
+			}
+			out = append(out, Sensor{UniqueID: id + "_context_used", Type: "sensor", Name: name + " context used", Icon: "mdi:text-box",
+				State: *c.Used, Unit: "tokens", StateClass: "measurement", Attributes: a})
+		}
+		if c.Fill != nil {
+			out = append(out, Sensor{UniqueID: id + "_context_fill", Type: "sensor", Name: name + " context fill", Icon: "mdi:gauge",
+				State: round(*c.Fill, 1), Unit: "%", StateClass: "measurement"})
+		}
+	}
+	return out
+}
+
 // aiLine is the menu's one line about the model servers: what the busiest
 // is doing ("AI: Qwen3.6 decode 42 tok/s · 31% of 131K"), else the model
 // loaded, else idle. "" when there's no engine, which hides it.

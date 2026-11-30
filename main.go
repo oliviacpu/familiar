@@ -82,9 +82,10 @@ func usage() {
       Report through an MQTT broker instead, with the password from standard input.
       --mqtt-user (default: the device ID, from the name) and --entity-prefix are optional.
   familiar once        Print one reading here, then the model servers' snapshot. Sends nothing.
-  familiar ai [--watch]
+  familiar ai [--watch] [--sessions]
                        Print what this computer's model servers are doing (--watch: every 2 s).
-                       Reads only; never loads a model.
+                       Reads only; never loads a model. --sessions: the agent harnesses'
+                       conversations instead (the Mac; --watch: every 15 s).
   familiar drives      Print each drive's health (temperature, wear, errors).
   familiar temps       List every temperature sensor, and which ones count as CPU and GPU.
   familiar run         Keep reporting (what the login item runs).
@@ -285,6 +286,7 @@ func cmdOnce() error {
 func cmdAI(args []string) error {
 	fs := flag.NewFlagSet("ai", flag.ContinueOnError)
 	watch := fs.Bool("watch", false, "print it again every 2 seconds")
+	sessions := fs.Bool("sessions", false, "print the agent harnesses' conversations instead")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -302,6 +304,11 @@ func cmdAI(args []string) error {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "familiar:", err, "(reading the others)")
 	}
+	if *sessions {
+		ac.Engines, ac.Probe, ac.Sessions = nil, false, cfg.aiSessions()
+		return printSessions(ai.New(ac), *watch)
+	}
+	ac.Sessions = false
 	c := ai.New(ac)
 	show := func(s ai.Snapshot) {
 		out, _ := json.MarshalIndent(s, "", "  ")
@@ -324,6 +331,35 @@ func cmdAI(args []string) error {
 			if s := c.Snapshot(); s != nil {
 				show(*s)
 			}
+		}
+	}
+}
+
+// printSessions prints the harnesses' conversations: once, or every time
+// they're read until interrupted.
+func printSessions(c *ai.Collector, watch bool) error {
+	if !c.SessionsOn() {
+		fmt.Println(`The agent harnesses' conversations aren't read here: only on a Mac, with "ai_sessions" on.`)
+		return nil
+	}
+	show := func(s *ai.Sessions) {
+		out, _ := json.MarshalIndent(s, "", "  ")
+		fmt.Println(string(out))
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	show(c.ReadSessions(ctx))
+	if !watch {
+		return nil
+	}
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+			show(c.ReadSessions(ctx))
 		}
 	}
 }

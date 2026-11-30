@@ -239,8 +239,17 @@ func TestAIConfig(t *testing.T) {
 		t.Errorf("from the environment: %+v", cfg)
 	}
 	ac := cfg.aiConfig()
-	if ac.Probe || ac.Poll != 3*time.Second || len(ac.Engines) != 2 {
+	if ac.Probe || ac.Poll != 3*time.Second || len(ac.Engines) != 2 || !ac.Sessions {
 		t.Errorf("ai.Config: %+v", ac)
+	}
+	// The harnesses' conversations: on a Mac unless set off.
+	if on := withDefaults(Config{}).aiConfig().Sessions; on != (runtime.GOOS == "darwin") {
+		t.Errorf("sessions by default: %v", on)
+	}
+	off := Config{}
+	applyEnv(&off, func(k string) string { return map[string]string{"FAMILIAR_AI_SESSIONS": "false"}[k] })
+	if off.aiSessions() || off.aiConfig().Sessions {
+		t.Error("ai_sessions false read as on")
 	}
 
 	saved, _ := json.Marshal(Config{AIEngines: []ai.EngineConfig{{Name: "mlx", Kind: "swap", URL: "http://127.0.0.1:18441", Context: 65536}}})

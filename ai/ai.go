@@ -30,10 +30,11 @@ type EngineConfig struct {
 
 // Config is what the collector needs.
 type Config struct {
-	Engines []EngineConfig
-	Probe   bool          // also look on the known loopback ports
-	Poll    time.Duration // how often a busy engine is sampled; 1 s if unset
-	Logf    func(format string, args ...any)
+	Engines  []EngineConfig
+	Probe    bool          // also look on the known loopback ports
+	Poll     time.Duration // how often a busy engine is sampled; 1 s if unset
+	Sessions bool          // read the harnesses' conversations (sessions.go; the Mac only)
+	Logf     func(format string, args ...any)
 }
 
 var engineName = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
@@ -94,6 +95,9 @@ type Collector struct {
 	ready   bool
 	router  *Router // the router's last read
 	routed  *routed // and the calls in it, for the engines it sends them to
+
+	sess     *sessionReader // nil when the harnesses' conversations aren't read
+	sessions *Sessions      // their last read
 }
 
 type candidate struct {
@@ -174,6 +178,11 @@ func New(cfg Config) *Collector {
 			c.hermes = &hermesCand{path: p}
 		}
 	}
+	if cfg.Sessions {
+		if st, ok := sessionStorePaths(); ok {
+			c.sess = newSessionReader(st, c.logf)
+		}
+	}
 	return c
 }
 
@@ -182,6 +191,13 @@ func New(cfg Config) *Collector {
 // hears each sample while an engine is busy.
 func (c *Collector) Run(ctx context.Context, onLive func(LiveUpdate)) {
 	var wg sync.WaitGroup
+	if c.sess != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.runSessions(ctx)
+		}()
+	}
 	start := func(e *engine, d time.Duration) {
 		wg.Add(1)
 		go func() {
@@ -214,6 +230,46 @@ func (c *Collector) Run(ctx context.Context, onLive func(LiveUpdate)) {
 			}
 		}
 	}
+}
+
+// runSessions reads the harnesses' conversations every sessionsEvery until
+// ctx ends.
+func (c *Collector) runSessions(ctx context.Context) {
+	t := time.NewTicker(sessionsEvery)
+	defer t.Stop()
+	for {
+		c.ReadSessions(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// SessionsOn is whether the harnesses' conversations are read here.
+func (c *Collector) SessionsOn() bool { return c.sess != nil }
+
+// ReadSessions reads the harnesses' conversations now, keeps them for
+// Sessions and returns them; nil when they aren't read here.
+func (c *Collector) ReadSessions(ctx context.Context) *Sessions {
+	if c.sess == nil {
+		return nil
+	}
+	s := c.sess.read(ctx, c.now())
+	c.mu.Lock()
+	c.sessions = s
+	c.mu.Unlock()
+	return s
+}
+
+// Sessions is the harnesses' conversations as last read, or nil before the
+// first read. Each read makes a new one, so it's never changed after: don't
+// change it either.
+func (c *Collector) Sessions() *Sessions {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessions
 }
 
 // Once reads everything one time and returns the snapshot.
