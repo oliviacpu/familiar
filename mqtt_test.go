@@ -949,6 +949,55 @@ func TestAITopicsKeepToTheTick(t *testing.T) {
 	}
 }
 
+// flakyTopics is a transport whose broker turns down its first messages.
+type flakyTopics struct {
+	mu    sync.Mutex
+	fails int
+	sent  []string
+}
+
+func (f *flakyTopics) send(context.Context, []Sensor) error { return nil }
+func (f *flakyTopics) knows(string) bool                    { return false }
+func (f *flakyTopics) close()                               {}
+
+func (f *flakyTopics) publishTopic(_ context.Context, sub string, _ []byte, _ bool, _ byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fails > 0 {
+		f.fails--
+		return errors.New("the MQTT broker didn't take a message in time")
+	}
+	f.sent = append(f.sent, sub)
+	return nil
+}
+
+func (f *flakyTopics) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.sent)
+}
+
+// A snapshot the broker didn't take holds nothing back: the next reading
+// sends it, and only one the broker took starts the wait.
+func TestAISnapshotAfterAFailedSend(t *testing.T) {
+	ft := &flakyTopics{fails: 1}
+	a := &agent{cfg: withDefaults(Config{Name: "spellbook"}), transport: ft, types: map[string]string{}, aiEvery: time.Hour}
+	defer a.stopAI()
+	a.last.AI = aiSnap("idle")
+	a.publishAI(context.Background())
+	if n := ft.count(); n != 0 {
+		t.Fatalf("%d sent through a failing broker", n)
+	}
+	a.publishAI(context.Background())
+	if n := ft.count(); n != 1 {
+		t.Errorf("the next reading sent %d, want 1", n)
+	}
+	a.publishAI(context.Background())
+	if n := ft.count(); n != 1 {
+		t.Errorf("sent %d within aiEvery of one the broker took, want 1", n)
+	}
+}
+
 // What can't be sent as JSON (a NaN somewhere) isn't sent at all: an empty
 // retained message would wipe the topic.
 func TestAITopicsSkipWhatCantBeSent(t *testing.T) {

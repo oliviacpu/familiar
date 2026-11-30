@@ -445,6 +445,42 @@ func TestClaudeTail(t *testing.T) {
 	noSentinel(t, "the tail's state", fmt.Sprintf("%+v", *tail.files[l.path].conv))
 }
 
+// claude-local run from the home folder is published as "~": the home
+// folder's name is the account's. A folder in it keeps its own name.
+func TestClaudeLocalFromTheHomeFolder(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "olivia")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows's
+	root := t.TempDir()
+	proj := filepath.Join(root, "-Users-olivia")
+	if err := os.MkdirAll(proj, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	tail := newClaudeTail(root)
+	for id, c := range map[string]struct{ cwd, want string }{
+		"s1": {home, "~"},
+		"s2": {home + string(filepath.Separator), "~"},
+		"s3": {filepath.Join(home, "Source", "record-crate"), "record-crate"},
+	} {
+		l := &claudeLog{t: t, path: filepath.Join(proj, id+".jsonl"), at: now.Add(-time.Minute), cwd: c.cwd}
+		l.append(l.user() + l.reply("msg_"+id, "end_turn", 10, 0, 0, 1, false))
+		ss, err := tail.read(now, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s := onlySession(t, ss, id); s.Project != c.want {
+			t.Errorf("%s: project %q, want %q", c.cwd, s.Project, c.want)
+		}
+		if out := fmt.Sprint(ss); strings.Contains(out, "olivia") {
+			t.Errorf("the account's name published: %s", out)
+		}
+	}
+}
+
 func TestReadLine(t *testing.T) {
 	long := strings.Repeat("x", 300)
 	br := bufio.NewReaderSize(strings.NewReader(long+"\nshort\n"+"partial"), 16)

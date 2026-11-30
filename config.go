@@ -335,11 +335,15 @@ func (c Config) validate() error {
 }
 
 // validateAI checks the model-server settings, and says everything wrong
-// with them. Its errors leave addresses out, in case one holds a password.
+// with them, each with what's done instead. Its errors leave addresses out,
+// in case one holds a password.
 func (c Config) validateAI() error {
 	engines := ai.CheckEngines(c.AIEngines)
+	if engines != nil {
+		engines = fmt.Errorf("%w (each wrong one is left out; the other servers are read)", engines)
+	}
 	if c.aiEnginesErr != "" {
-		engines = errors.New(c.aiEnginesErr)
+		engines = errors.New(c.aiEnginesErr + " (none of them is read)")
 	}
 	var msgs []string
 	for _, err := range []error{engines, c.checkPoll(), checkDashboard(c.AIDashboardURL)} {
@@ -357,7 +361,7 @@ func (c Config) validateAI() error {
 // instead. 0 is unset.
 func (c Config) checkPoll() error {
 	if p := c.AIPollSeconds; p != 0 && (p < minAIPoll || p > maxAIPoll) {
-		return fmt.Errorf("ai_poll_seconds %d is outside %d to %d: reading busy servers every %d s", p, minAIPoll, maxAIPoll, c.aiPoll())
+		return fmt.Errorf("ai_poll_seconds %d is outside %d to %d, so busy servers are read every %d s instead", p, minAIPoll, maxAIPoll, c.aiPoll())
 	}
 	return nil
 }
@@ -376,10 +380,11 @@ func checkDashboard(raw string) error {
 	return nil
 }
 
-// aiSetup is the collector's settings, and what's wrong with them to log.
-// A wrong engine never stops familiar: the collector leaves out each one
-// that fails ai.CheckEngines (and a second of the same name or address), and
-// reads the rest and the usual ports.
+// aiSetup is the collector's settings, and what's wrong with them to log,
+// as it is: each part says what's done instead. A wrong engine never stops
+// familiar: the collector leaves out each one that fails ai.CheckEngines
+// (and a second of the same name or address), and reads the rest and the
+// usual ports.
 func (c Config) aiSetup() (ai.Config, error) {
 	return c.aiConfig(), c.validateAI()
 }

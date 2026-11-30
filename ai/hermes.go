@@ -33,8 +33,9 @@ func hermesFile() string {
 }
 
 // readHermesBase reads the server's address from server.json, decoding
-// base_url alone. It must be on this machine. Its errors name the file and
-// never its path (they become the engine's published note), nor the address.
+// base_url alone. It must be on this machine, and not LocalAI's router's
+// port. Its errors name the file and never its path (they become the
+// engine's published note), nor the address.
 func readHermesBase(path string) (string, time.Time, error) {
 	name := filepath.Base(path)
 	st, err := os.Stat(path)
@@ -61,6 +62,9 @@ func readHermesBase(path string) (string, time.Time, error) {
 	base := u.Scheme + "://" + u.Host
 	if !isLoopback(base) {
 		return "", st.ModTime(), errors.New(name + " names a server on another machine; it's left alone")
+	}
+	if isRouterAddr(base) {
+		return "", st.ModTime(), errors.New(name + " names LocalAI's router's port, which takes anything but /router/state for a model call; it's left alone")
 	}
 	return base, st.ModTime(), nil
 }
@@ -108,6 +112,7 @@ type hermesState struct {
 
 	child    *client // the loaded model's own server
 	childFor string  // which model, on which port
+	refused  string  // the model and port last left alone for being LocalAI's router's, once logged
 	props    *props
 	propsAt  time.Time
 }
@@ -178,7 +183,10 @@ func (c *Collector) followHermes(e *engine, now time.Time, onLive func(LiveUpdat
 	base, mtime, err := readHermesBase(h.path)
 	h.mtime = mtime
 	if err != nil {
-		h.gone = "Hermes's " + err.Error()
+		if gone := "Hermes's " + err.Error(); gone != h.gone {
+			c.logf("ai: %s: %s", e.cfg.Name, gone)
+			h.gone = gone
+		}
 		return
 	}
 	h.gone = ""
@@ -345,13 +353,24 @@ func (c *Collector) refreshHermes(ctx context.Context, e *engine, now time.Time,
 		c.dropChild(e, now, onLive)
 		return c.next(e, now, false), nil
 	}
+	key := loaded.id + "@" + strconv.Itoa(loaded.port)
 	base := childURL(e.cl.url(), *loaded)
-	if base == "" {
+	switch {
+	case base == "":
 		v.Note = "its model's server isn't on this machine"
+	case isRouterAddr(base):
+		v.Note = "its model's server is on LocalAI's router's port; it's left alone"
+		if h.refused != key {
+			c.logf("ai: %s: %s's server is on LocalAI's router's port, which takes anything but /router/state for a model call; asking it nothing", e.cfg.Name, loaded.id)
+			h.refused = key
+		}
+		base = ""
+	}
+	if base == "" {
 		c.dropChild(e, now, onLive)
 		return c.next(e, now, false), nil
 	}
-	if key := loaded.id + "@" + strconv.Itoa(loaded.port); h.child == nil || h.childFor != key || h.child.url() != base {
+	if h.child == nil || h.childFor != key || h.child.url() != base {
 		c.dropChild(e, now, onLive)
 		cl, err := newClient(KindLlamaChild, base)
 		if err != nil {

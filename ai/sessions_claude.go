@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -57,7 +58,7 @@ type claudeCall struct {
 }
 
 // claudeLine is all Familiar decodes of a line. Of cwd, only the folder's
-// name is kept.
+// name is kept (projectName).
 type claudeLine struct {
 	Type        string        `json:"type"`
 	Subtype     string        `json:"subtype"`
@@ -244,7 +245,7 @@ func (c *claudeConv) add(line []byte) {
 		return
 	}
 	if l.Cwd != "" {
-		c.project = clip(folderName(l.Cwd), 128)
+		c.project = clip(projectName(l.Cwd), 128)
 	}
 	ts, _ := time.Parse(time.RFC3339Nano, l.Timestamp)
 	if !ts.IsZero() {
@@ -317,6 +318,25 @@ func (c *claudeConv) session(window *int, origin string, mtime time.Time) (Sessi
 	}
 	s.Context = contextOf(window, used)
 	return s, true
+}
+
+// projectName is what a conversation's working folder is published as: its
+// name, or "~" for the home folder, whose name is the account's.
+func projectName(cwd string) string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" && samePath(cwd, home) {
+		return "~"
+	}
+	return folderName(cwd)
+}
+
+// samePath is whether two paths name the same folder, trailing separators
+// aside; on a Mac or Windows, whatever their case.
+func samePath(a, b string) bool {
+	a, b = strings.TrimRight(a, `/\`), strings.TrimRight(b, `/\`)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // folderName is the last part of a folder's path: the rest names the home

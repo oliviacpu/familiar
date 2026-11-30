@@ -43,8 +43,8 @@ var engineName = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
 var configurable = map[string]bool{KindSwap: true, KindOllama: true, KindLlama: true}
 
 // CheckEngines checks configured engines: names are unique slugs, kinds are
-// known, and addresses are a server alone, with no user or password. Its
-// errors leave the address out.
+// known, and addresses are a server alone, with no user or password, and not
+// LocalAI's router's. Its errors leave the address out.
 func CheckEngines(es []EngineConfig) error {
 	seen := map[string]bool{}
 	for _, e := range es {
@@ -63,6 +63,9 @@ func CheckEngines(es []EngineConfig) error {
 		}
 		if _, err := checkURL(e.URL); err != nil {
 			return fmt.Errorf("ai_engines %s: url %w", e.Name, err)
+		}
+		if isRouterAddr(e.URL) {
+			return fmt.Errorf("ai_engines %s: url is LocalAI's router's port, which takes anything but /router/state for a model call; familiar finds the router itself", e.Name)
 		}
 		if e.Context < 0 {
 			return fmt.Errorf("ai_engines %s: context can't be negative", e.Name)
@@ -160,12 +163,18 @@ func (c *Collector) newEngine(ec EngineConfig, cl *client) *engine {
 		e.samp = newSampler(c.poll, "llama-server")
 	}
 	if ec.Kind == KindSwap {
-		e.front.used = map[string]time.Time{}
+		e.front.used, e.front.ttft = map[string]time.Time{}, map[string]float64{}
 		e.samp.onEnd = func(r *Request) {
-			// The front saw the request arrive: its effort, and its start if the sampler missed it.
+			// The front saw the request arrive: its effort, and its start if the
+			// sampler missed it. Its record of the same request takes the
+			// sampler's time to first token (frontState.sampledFirst).
 			rows := []Request{*r}
-			withEffort(rows, e.front.requests, c.idle+1500*time.Millisecond, e.front.used, true)
+			f := withEffort(rows, e.front.requests, c.idle+1500*time.Millisecond, e.front.used, true)[0]
 			*r = rows[0]
+			if f != nil && f.key != "" && r.TTFT != nil {
+				e.front.ttft[f.key] = *r.TTFT
+				e.front.sampledFirst()
+			}
 		}
 	}
 	return e
@@ -331,7 +340,8 @@ func (c *Collector) pass(ctx context.Context, onLive func(LiveUpdate)) map[*engi
 // probe tries the loopback candidates that are due, and adds those that turn
 // out to be the kind expected. One that's something else is logged once and
 // asked nothing but /v1/models again; where the router was expected, it's
-// asked nothing ever again (markNotRouter).
+// asked nothing ever again (markNotRouter), and nor is one that took too long
+// to answer there.
 func (c *Collector) probe(ctx context.Context) []*engine {
 	var found []*engine
 	for _, cand := range c.cands {
@@ -354,6 +364,10 @@ func (c *Collector) probe(ctx context.Context) []*engine {
 				c.logf("ai: %s doesn't answer like %s; leaving it alone", cand.cfg.URL, cand.cfg.Kind)
 				cand.logged = true
 			}
+			continue
+		case slow: // only ever the router's port
+			c.markNotRouter(cand.cfg)
+			c.logf("ai: %s took over %v to answer /router/state, which LocalAI's router answers at once; asking it nothing again", cand.cfg.URL, requestTimeout)
 			continue
 		}
 		cand.found = true
@@ -380,8 +394,8 @@ func (c *Collector) probe(ctx context.Context) []*engine {
 }
 
 // markNotRouter remembers a port where the router was expected and something
-// else answered /router/state: swap.py would load a model for it, so it's
-// never asked again while Familiar runs.
+// else answered /router/state, or nothing did in time: swap.py would load a
+// model for it, so it's never asked again while Familiar runs.
 func (c *Collector) markNotRouter(ec EngineConfig) {
 	if ec.Kind != KindRouter {
 		return
@@ -546,10 +560,11 @@ func (c *Collector) finishView(e *engine, v *Engine, now time.Time) {
 		v.Recent = append([]Request(nil), recent[:min(len(recent), keepRequests)]...)
 		v.Last = &v.Recent[0]
 	}
-	v.Rates = engineRates(now, v.Last, &e.book, v.Totals)
+	v.Rates = engineRates(now, v.Last, &e.book, lifetime(v))
 	for k, at := range e.front.used {
 		if now.Sub(at) > meanWindow {
 			delete(e.front.used, k)
+			delete(e.front.ttft, k)
 		}
 	}
 	if !e.seenAt.IsZero() {

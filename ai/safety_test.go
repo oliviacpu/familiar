@@ -144,7 +144,11 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 	// default model for /router/state. So the first contact asks /router/state,
 	// and once it answers like something else, it's asked nothing ever again.
 	swapAtRouter := newFakeSwap(t, clk)
-	c, _ := testCollector(t, clk,
+	// And an old swap.py there that's loading its default model for it: acquire
+	// holds the request past the client's 2 s. Asked again, it would load again.
+	slowSwapAtRouter := newFakeSwap(t, clk)
+	slowSwapAtRouter.set(func(f *fakeSwap) { f.block = requestTimeout + 500*time.Millisecond })
+	c, logs := testCollector(t, clk,
 		[]EngineConfig{{Name: "hermes", Kind: KindLlama, URL: swapAsLlama.srv.URL}, {Name: "mine", Kind: KindOllama, URL: swapAsOllama.srv.URL}},
 		[]EngineConfig{
 			{Name: "ollama", Kind: KindOllama, URL: swapAtOllama.srv.URL},
@@ -154,6 +158,7 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 			{Name: "front", Kind: KindSwap, URL: rgb.srv.URL},
 			{Name: "front", Kind: KindSwap, URL: mac.srv.URL},
 			{Name: "router", Kind: KindRouter, URL: swapAtRouter.srv.URL},
+			{Name: "router", Kind: KindRouter, URL: slowSwapAtRouter.srv.URL},
 			{Name: "router", Kind: KindRouter, URL: router.srv.URL},
 		})
 	c.hermes = &hermesCand{path: hermesFile}
@@ -193,6 +198,14 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 	}
 	if got := swapAtRouter.seen(); !slices.Equal(got, []string{"/router/state"}) {
 		t.Errorf("swap.py where the router is expected was asked %v over 50 cycles, want /router/state once", got)
+	}
+	if got := slowSwapAtRouter.seen(); !slices.Equal(got, []string{"/router/state"}) {
+		t.Errorf("a loading swap.py where the router is expected was asked %v over 50 cycles, want /router/state once", got)
+	}
+	if !slices.ContainsFunc(*logs, func(l string) bool {
+		return strings.Contains(l, slowSwapAtRouter.srv.URL) && strings.Contains(l, "asking it nothing again")
+	}) {
+		t.Errorf("the slow answer wasn't logged: %v", *logs)
 	}
 
 	// And the real loop, on its own timers, while the fronts change under it.
@@ -242,6 +255,9 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 	}
 	if loads, nonGET, queries := swapAtRouter.violations(); len(loads) > 2 || len(nonGET)+len(queries) > 0 {
 		t.Errorf("swap.py where the router is expected: %d loads %v, non-GET %v, queries %v", len(loads), loads, nonGET, queries)
+	}
+	if loads, nonGET, queries := slowSwapAtRouter.violations(); len(loads) > 1 || len(nonGET)+len(queries) > 0 {
+		t.Errorf("a loading swap.py where the router is expected: %d loads %v, non-GET %v, queries %v", len(loads), loads, nonGET, queries)
 	}
 	for name, h := range map[string]*fakeHermes{"Hermes's router": hermes, "Hermes's router, started again": hermes2} {
 		if loads := h.violations(); len(loads) > 0 {

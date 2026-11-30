@@ -43,6 +43,10 @@ type Engine struct {
 	Note    string     `json:"note,omitempty"`
 	SeenAt  *time.Time `json:"seen_at,omitempty"` // when it last answered
 	Routed  bool       `json:"routed,omitempty"`  // the Mac's router sends calls here, and says when one runs
+
+	// own are the server's own totals behind a front, whose Totals are the
+	// front's: the lifetime means come from them (lifetime).
+	own *Totals
 }
 
 // Model is one model a server can run.
@@ -132,7 +136,8 @@ type Totals struct {
 	PromptSeconds *float64   `json:"prompt_seconds,omitempty"`
 	DecodeSeconds *float64   `json:"decode_seconds,omitempty"`
 	// Timed are the totals of the requests that carried their timings (a
-	// front's, with LocalAI's request timings): the lifetime means are these.
+	// front's, with LocalAI's request timings). The lifetime means come from
+	// these only where the server behind keeps no totals of its own.
 	Timed *TimedTotals `json:"timed,omitempty"`
 }
 
@@ -158,7 +163,7 @@ type Rates struct {
 type Rate struct {
 	Last    *float64   `json:"last,omitempty"`     // the last request's
 	Mean10m *float64   `json:"mean_10m,omitempty"` // over the last 10 minutes
-	Mean    *float64   `json:"mean,omitempty"`     // since the engine started (a front: across its models)
+	Mean    *float64   `json:"mean,omitempty"`     // since the server started (behind a front, the model loaded now; see lifetime)
 	Source  string     `json:"source,omitempty"`
 	Model   string     `json:"model,omitempty"`
 	At      *time.Time `json:"at,omitempty"`

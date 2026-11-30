@@ -141,11 +141,12 @@ type agent struct {
 	refresh   func()            // redraws the menu, where there is one; set before the loop starts
 
 	// The AI topics (MQTT only): when familiar/<id>/ai last went out, at most
-	// every aiEvery, with a timer for one held back; and the live topic's
-	// last message and whether it said busy.
+	// every aiEvery, with a timer for one held back, and whether one is going
+	// out now; and the live topic's last message and whether it said busy.
 	aiMu      sync.Mutex
 	aiEvery   time.Duration
-	aiSentAt  time.Time
+	aiSentAt  time.Time // when the last one that the broker took started
+	aiSending bool
 	aiTimer   *time.Timer
 	aiErr     string
 	aiStopped bool
@@ -170,7 +171,7 @@ func newAgent(cfg Config) *agent {
 	if cfg.aiOn() {
 		ac, err := cfg.aiSetup()
 		if err != nil {
-			log.Printf("model servers: %v; reading the others and the usual ports", err)
+			log.Printf("model servers: %v", err) // each part says what's done instead
 		}
 		a.ai = ai.New(ac)
 	}
@@ -262,9 +263,10 @@ func (a *agent) aiSnapshot() *ai.Snapshot {
 }
 
 // publishAI sends the model servers' snapshot to familiar/<id>/ai
-// (retained, QoS 1), at most every aiEvery: one asked for sooner goes when
-// that's up. It waits for the broker no longer than ctx allows (a reading's
-// tick). Only the MQTT transport has topics.
+// (retained, QoS 1), at most every aiEvery after one the broker took: one
+// asked for sooner, or while one is going out, goes when that's up. It waits
+// for the broker no longer than ctx allows (a reading's tick). Only the MQTT
+// transport has topics.
 func (a *agent) publishAI(ctx context.Context) {
 	t, ok := a.transport.(topics)
 	if !ok {
@@ -275,7 +277,10 @@ func (a *agent) publishAI(ctx context.Context) {
 		a.aiMu.Unlock()
 		return
 	}
-	if wait := a.aiEvery - time.Since(a.aiSentAt); !a.aiSentAt.IsZero() && wait > 0 {
+	if wait := a.aiEvery - time.Since(a.aiSentAt); a.aiSending || (!a.aiSentAt.IsZero() && wait > 0) {
+		if a.aiSending {
+			wait = a.aiEvery
+		}
 		if a.aiTimer == nil {
 			a.aiTimer = time.AfterFunc(wait, func() {
 				a.aiMu.Lock()
@@ -292,11 +297,16 @@ func (a *agent) publishAI(ctx context.Context) {
 		a.aiMu.Unlock()
 		return
 	}
-	a.aiSentAt = time.Now()
+	a.aiSending = true
 	a.aiMu.Unlock()
+	started := time.Now()
 	err := sendJSON(ctx, t, "ai", s, true, 1)
 	a.aiMu.Lock()
 	defer a.aiMu.Unlock()
+	a.aiSending = false
+	if err == nil { // one that failed holds nothing back: the next reading tries again
+		a.aiSentAt = started
+	}
 	logOnce(&a.aiErr, "sending the model servers' snapshot", err)
 }
 

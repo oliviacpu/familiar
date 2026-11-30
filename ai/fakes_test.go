@@ -72,6 +72,7 @@ type fakeSwap struct {
 	fail     map[string]int           // paths that answer with this status instead
 	latency  map[string]time.Duration // how long each path takes to answer, on the fake clock
 	jitter   time.Duration            // added to the times it reports, as a read's latency would be
+	block    time.Duration            // how long a request it loads a model for takes, in real time, as acquire does while it loads
 }
 
 type polyLiveState struct {
@@ -203,6 +204,14 @@ func (f *fakeSwap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.loads = append(f.loads, req) // backend.acquire(None)
+	if d := f.block; d > 0 {
+		f.mu.Unlock()
+		select {
+		case <-time.After(d):
+		case <-r.Context().Done(): // the client gave up; swap.py would load on regardless
+		}
+		f.mu.Lock()
+	}
 	reply(w, 503, map[string]any{"error": "fake: that would have loaded a model"})
 }
 
