@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/oliviacpu/familiar/ai"
 )
 
 // fakeBroker speaks enough MQTT 3.1.1 for familiar: CONNECT with a user,
@@ -726,5 +728,143 @@ func TestMQTTSilentBroker(t *testing.T) {
 	m.close()
 	if d := time.Since(start); d > 4*time.Second {
 		t.Errorf("close took %v", d)
+	}
+}
+
+// The model servers' sensors are described once: an engine going idle,
+// busy, off, to another model and unloaded only changes states and
+// attributes. A new engine adds its sensors, once.
+func TestAIDiscoveryStable(t *testing.T) {
+	b := newFakeBroker(t, "spellbook", fakePassword)
+	m := testMQTT(t, b, fakePassword)
+	a := &agent{cfg: withDefaults(Config{Name: "spellbook"}), transport: m, types: map[string]string{}}
+	report := func(s *ai.Snapshot) map[string]any {
+		t.Helper()
+		r := testReading()
+		r.AI = s
+		if _, err := a.report(context.Background(), r); err != nil {
+			t.Fatal(err)
+		}
+		return lastJSON(t, b, stateTopic)
+	}
+	for _, st := range []string{"idle", "decode", "off", "model", "unloaded", "idle"} {
+		s := report(aiSnap(st))
+		switch st {
+		case "decode":
+			if s["ai_front"] != "busy" || s["ai_front_busy"] != "ON" || s["ai_front_context_used"] != 52000.0 || s["ai_router_calls_live"] != 1.0 {
+				t.Errorf("decode: %v", s)
+			}
+		case "off":
+			for _, id := range []string{"ai_front_model", "ai_front_busy", "ai_front_context", "ai_front_requests", "ai_router_calls", "ai_router_calls_live"} {
+				if v, ok := s[id]; !ok || v != nil {
+					t.Errorf("off: %s = %v, want unknown", id, v)
+				}
+			}
+			if s["ai_front"] != "off" || s["ai_router"] != "off" || s["ai_front_decode_speed"] != 42.3 {
+				t.Errorf("off: %v %v %v", s["ai_front"], s["ai_router"], s["ai_front_decode_speed"])
+			}
+		case "model":
+			if s["ai_front_model"] != "gemma-4-26B" || s["attrs"].(map[string]any)["ai_front_decode_speed"].(map[string]any)["model"] != "gemma-4-26B" {
+				t.Errorf("model: %v", s["ai_front_model"])
+			}
+		case "unloaded":
+			if s["ai_front"] != "unloaded" || s["ai_front_model"] != nil || s["ai_front_busy"] != "OFF" {
+				t.Errorf("unloaded: %v %v %v", s["ai_front"], s["ai_front_model"], s["ai_front_busy"])
+			}
+		}
+	}
+	if n := len(b.messages(discoveryTopic)); n != 1 {
+		t.Fatalf("%d discovery messages through the states, want 1", n)
+	}
+	cmps := lastJSON(t, b, discoveryTopic)["components"].(map[string]any)
+	if c := cmps["ai_front_decode_speed"].(map[string]any); c["default_entity_id"] != "sensor.macbook_model_front_decode_speed" ||
+		c["unit_of_measurement"] != "tok/s" || c["json_attributes_template"] != "{{ value_json.attrs.ai_front_decode_speed | tojson }}" {
+		t.Errorf("decode speed: %v", c)
+	}
+	if c := cmps["ai_front_busy"].(map[string]any); c["platform"] != "binary_sensor" || c["device_class"] != "running" {
+		t.Errorf("busy: %v", c)
+	}
+	if c := cmps["ai_router"].(map[string]any); c["default_entity_id"] != "sensor.macbook_router" || c["icon"] != "mdi:call-split" {
+		t.Errorf("router: %v", c)
+	}
+
+	// Ollama appears: described again, once.
+	ollama := ai.Engine{Name: "ollama", Kind: ai.KindOllama, URL: "http://127.0.0.1:11434", State: ai.StateUnloaded}
+	report(aiSnap("idle", ollama))
+	report(aiSnap("decode", ollama))
+	if n := len(b.messages(discoveryTopic)); n != 2 {
+		t.Errorf("%d discovery messages after a new engine, want 2", n)
+	}
+	if _, ok := lastJSON(t, b, discoveryTopic)["components"].(map[string]any)["ai_ollama"]; !ok {
+		t.Error("the new discovery lacks Ollama")
+	}
+}
+
+// familiar/<id>/ai is the snapshot, retained at QoS 1, at most every
+// aiEvery; familiar/<id>/ai/live goes at QoS 0, not retained, once a second
+// while busy and once when idle again. The webhook has no topics.
+func TestAITopics(t *testing.T) {
+	const aiTopic, liveTopic = "familiar/spellbook/ai", "familiar/spellbook/ai/live"
+	b := newFakeBroker(t, "spellbook", fakePassword)
+	m := testMQTT(t, b, fakePassword)
+	a := &agent{cfg: withDefaults(Config{Name: "spellbook"}), transport: m, types: map[string]string{}, aiEvery: 400 * time.Millisecond}
+	r := testReading()
+	r.AI = aiSnap("idle")
+	if _, err := a.report(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	ms := b.messages(aiTopic)
+	if len(ms) != 1 || !ms[0].Retained || ms[0].QoS != 1 {
+		t.Fatalf("ai: %+v", ms)
+	}
+	var snap ai.Snapshot
+	if err := json.Unmarshal([]byte(ms[0].Payload), &snap); err != nil || snap.V != 1 || snap.Engines[0].Name != "front" || snap.Router == nil {
+		t.Errorf("snapshot: %v %+v", err, snap)
+	}
+
+	busy := ai.LiveUpdate{Engine: "front", At: time.Now(), Live: ai.Live{Phase: ai.PhaseDecode, Decode: f(42)}}
+	a.publishLive(busy)
+	waitFor(t, "a live message", func() bool { return len(b.messages(liveTopic)) == 1 })
+	a.publishLive(busy) // within the second: held back
+	time.Sleep(950 * time.Millisecond)
+	if n := len(b.messages(liveTopic)); n != 1 {
+		t.Errorf("%d live messages within a second", n)
+	}
+	a.publishLive(busy)
+	waitFor(t, "the next second's", func() bool { return len(b.messages(liveTopic)) == 2 })
+	end := ai.LiveUpdate{Engine: "front", At: time.Now(), Live: ai.Live{Phase: ai.PhaseIdle}, Ended: &ai.Request{Source: ai.SourceSampled, Output: ip(300)}}
+	a.publishLive(end)
+	waitFor(t, "the idle message", func() bool { return len(b.messages(liveTopic)) == 3 })
+	a.publishLive(end) // idle again: nothing more
+	time.Sleep(100 * time.Millisecond)
+	ms = b.messages(liveTopic)
+	if len(ms) != 3 {
+		t.Errorf("%d live messages, want 3", len(ms))
+	}
+	for i, msg := range ms {
+		var l liveMsg
+		if msg.QoS != 0 || msg.Retained || json.Unmarshal([]byte(msg.Payload), &l) != nil || l.Busy != (i < 2) {
+			t.Errorf("live %d: %+v", i, msg)
+		}
+	}
+
+	// The request that ended sends the snapshot; a second one soon after waits its turn.
+	waitFor(t, "the snapshot after the request", func() bool { return len(b.messages(aiTopic)) == 2 })
+	start := time.Now()
+	a.publishAI()
+	time.Sleep(100 * time.Millisecond)
+	if n := len(b.messages(aiTopic)); n != 2 {
+		t.Errorf("a snapshot went %v after the last", time.Since(start))
+	}
+	waitFor(t, "the held-back snapshot", func() bool { return len(b.messages(aiTopic)) == 3 })
+	if d := time.Since(start); d < 250*time.Millisecond {
+		t.Errorf("held back only %v", d)
+	}
+
+	if _, ok := transport(newMobileApp("http://127.0.0.1:1", "fake-hook")).(topics); ok {
+		t.Error("the webhook has topics")
+	}
+	if err := m.publishTopic("ai/#", nil, false, 0); err == nil {
+		t.Error("a wildcard topic was taken")
 	}
 }

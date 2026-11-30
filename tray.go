@@ -8,7 +8,9 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
+	"sync"
 
 	"fyne.io/systray"
 )
@@ -33,14 +35,15 @@ func runReporter(ctx context.Context, a *agent) error {
 	ready := make(chan struct{}) // closed once the icon and its menu exist
 	var items *menuItems
 	done := make(chan error, 1)
+	a.refresh = func() { // after each report, and as the model servers' work changes
+		select {
+		case <-ready:
+			items.show(a.menu())
+		default:
+		}
+	}
 	go func() {
-		done <- loop(ctx, a, func() {
-			select {
-			case <-ready:
-				items.show(a.menu())
-			default:
-			}
-		})
+		done <- loop(ctx, a, a.refresh)
 		cancel()
 		select {
 		case <-ready: // onReady's goroutine below ends systray.Run
@@ -54,7 +57,7 @@ func runReporter(ctx context.Context, a *agent) error {
 		hideDockIcon()
 		systray.SetTemplateIcon(iconMenuBar, iconTray)
 		systray.SetTooltip("Familiar")
-		items = newMenuItems(ctx)
+		items = newMenuItems(ctx, a.cfg.aiDashboard())
 		systray.AddSeparator()
 		quit := systray.AddMenuItem("Quit Familiar", "Stop reporting until you next sign in")
 		items.show(a.menu())
@@ -73,7 +76,8 @@ func runReporter(ctx context.Context, a *agent) error {
 }
 
 type menuItems struct {
-	title, problem, activity, cpu, memory, disk, drives, gpu, network, battery *systray.MenuItem
+	mu                                                                             sync.Mutex // show runs from the loop and from the model servers' updates
+	title, problem, activity, cpu, memory, disk, drives, gpu, ai, network, battery *systray.MenuItem
 }
 
 // opener is what clicking a reading does. Each platform sets openCPU and the
@@ -83,10 +87,28 @@ type opener func()
 // launcher opens an app or settings page with a command.
 func launcher(argv ...string) opener { return func() { launch(argv) } }
 
+// openURL opens an address in the browser (the AI line's ai_dashboard_url),
+// or is nil without one.
+func openURL(u string) opener {
+	if u == "" {
+		return nil
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		return launcher("/usr/bin/open", u)
+	case "windows":
+		return launcher("rundll32.exe", "url.dll,FileProtocolHandler", u)
+	}
+	if p, err := exec.LookPath("xdg-open"); err == nil {
+		return launcher(p, u)
+	}
+	return nil
+}
+
 // newMenuItems lays out the menu. A reading with somewhere to look closer
 // opens it when clicked. Everything else is disabled, so it reads as a label
-// rather than a button.
-func newMenuItems(ctx context.Context) *menuItems {
+// rather than a button. dashboard is where the AI line goes.
+func newMenuItems(ctx context.Context, dashboard string) *menuItems {
 	label := func() *systray.MenuItem { it := systray.AddMenuItem("", ""); it.Disable(); return it }
 	opens := func(open opener) *systray.MenuItem {
 		if open == nil {
@@ -108,7 +130,8 @@ func newMenuItems(ctx context.Context) *menuItems {
 	m := &menuItems{title: label(), problem: label(), activity: opens(openCPU)}
 	systray.AddSeparator()
 	m.cpu, m.memory, m.disk, m.drives = opens(openCPU), opens(openMemory), opens(openStorage), opens(openStorage)
-	m.gpu, m.network, m.battery = opens(openGPU), opens(openNetwork), opens(openBattery)
+	m.gpu, m.ai = opens(openGPU), opens(openURL(dashboard))
+	m.network, m.battery = opens(openNetwork), opens(openBattery)
 	return m
 }
 
@@ -123,6 +146,8 @@ func launch(argv []string) {
 }
 
 func (m *menuItems) show(t menuText) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	set := func(it *systray.MenuItem, s string) {
 		if s == "" {
 			it.Hide()
@@ -139,6 +164,7 @@ func (m *menuItems) show(t menuText) {
 	set(m.disk, t.Disk)
 	set(m.drives, t.Drives)
 	set(m.gpu, t.GPU)
+	set(m.ai, t.AI)
 	set(m.network, t.Network)
 	set(m.battery, t.Battery)
 }

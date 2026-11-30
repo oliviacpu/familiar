@@ -1,0 +1,390 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/oliviacpu/familiar/ai"
+)
+
+// The model servers' sensors (package ai): a fixed set per engine, ai_<name>,
+// sent only when the engine's kind can supply each, and per reading only
+// when the value is known; a known sensor without a value goes unknown
+// through report's usual path. Names and icons never change with the state:
+// MQTT takes them only from discovery, and a change would describe the
+// computer again. Detail that changes with each request goes to
+// familiar/<id>/ai, not into attributes: no lists of requests here, and no
+// GPU figures (Familiar has its own GPU sensors).
+
+var aiSensorID = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
+
+// aiKindName is what Home Assistant calls each kind of engine.
+var aiKindName = map[string]string{
+	ai.KindOllama:      "Ollama",
+	ai.KindSwap:        "Model front",
+	ai.KindLlama:       "llama.cpp",
+	ai.KindLlamaRouter: "Hermes llama.cpp",
+}
+
+// aiUsualName is the name each kind is found under on its usual port; any
+// other name (a configured engine, a second front) is added to its own.
+var aiUsualName = map[string]string{ai.KindOllama: "ollama", ai.KindSwap: "front", ai.KindLlamaRouter: "hermes"}
+
+func aiEngineName(e ai.Engine) string {
+	n := aiKindName[e.Kind]
+	if n == "" {
+		n = e.Kind
+	}
+	if e.Name != aiUsualName[e.Kind] {
+		n += " (" + e.Name + ")"
+	}
+	return n
+}
+
+func aiSensors(s *ai.Snapshot) []Sensor {
+	if s == nil {
+		return nil
+	}
+	var out []Sensor
+	seen := map[string]bool{}
+	add := func(xs []Sensor) {
+		for _, x := range xs {
+			if !seen[x.UniqueID] { // an engine whose sensors another's would take is left that one's
+				seen[x.UniqueID] = true
+				out = append(out, x)
+			}
+		}
+	}
+	if s.Router != nil {
+		add(routerSensors(*s.Router))
+	}
+	for _, e := range s.Engines {
+		add(engineSensors(e))
+	}
+	return out
+}
+
+func engineSensors(e ai.Engine) []Sensor {
+	if !aiSensorID.MatchString(e.Name) || e.Name == "router" {
+		return nil
+	}
+	id, name := "ai_"+e.Name, aiEngineName(e)
+	measure := func(suffix, label, icon, unit, class string, v any, attrs map[string]any) Sensor {
+		return Sensor{UniqueID: id + suffix, Type: "sensor", Name: name + " " + label, Icon: icon, State: v, Unit: unit,
+			DeviceClass: class, StateClass: "measurement", Attributes: attrs}
+	}
+	total := func(suffix, label, icon, unit string, v int64) Sensor {
+		return Sensor{UniqueID: id + suffix, Type: "sensor", Name: name + " " + label, Icon: icon, State: v, Unit: unit, StateClass: "total_increasing"}
+	}
+	out := []Sensor{{UniqueID: id, Type: "sensor", Name: name, Icon: "mdi:robot", State: e.State, Attributes: engineAttributes(e)}}
+	// Ollama says nothing about what runs on it; the Mac's router does, for the calls it carries.
+	if e.State != ai.StateOff && (e.Kind != ai.KindOllama || e.Routed) {
+		out = append(out, Sensor{UniqueID: id + "_busy", Type: "binary_sensor", Name: name + " busy", State: e.Busy, DeviceClass: "running"})
+	}
+	var loaded *ai.Model
+	for i := range e.Models {
+		if e.Models[i].ID == e.Model && e.Model != "" {
+			loaded = &e.Models[i]
+		}
+	}
+	if e.Model != "" {
+		out = append(out, Sensor{UniqueID: id + "_model", Type: "sensor", Name: name + " model", Icon: "mdi:brain", State: e.Model,
+			Attributes: modelAttributes(loaded)})
+	}
+	if loaded != nil && loaded.SizeBytes != nil {
+		out = append(out, measure("_model_size", "model size", "mdi:database", "GB", "data_size", round(float64(*loaded.SizeBytes)/1e9, 2), nil))
+	}
+	if c := e.Context; c != nil {
+		if c.Window != nil {
+			out = append(out, measure("_context", "context", "mdi:text-box-outline", "tokens", "", *c.Window, nil))
+		}
+		if c.Used != nil {
+			out = append(out, measure("_context_used", "context used", "mdi:text-box", "tokens", "", *c.Used, nil))
+		}
+		if c.Fill != nil {
+			out = append(out, measure("_context_fill", "context fill", "mdi:gauge", "%", "", round(*c.Fill, 1), nil))
+		}
+	}
+	if r := e.Rates; r != nil {
+		speed := func(suffix, label, icon string, x ai.Rate) {
+			v := x.Last
+			if v == nil {
+				v = x.Mean10m
+			}
+			if v != nil {
+				out = append(out, measure(suffix, label, icon, "tok/s", "", round(*v, 1), rateAttributes(x)))
+			}
+		}
+		speed("_prefill_speed", "prefill speed", "mdi:speedometer-slow", r.Prefill)
+		speed("_decode_speed", "decode speed", "mdi:speedometer", r.Decode)
+		if r.TTFT != nil {
+			out = append(out, measure("_first_token", "first token", "mdi:timer-outline", "s", "duration", round(*r.TTFT, 2), nil))
+		}
+	}
+	if e.Last != nil && e.Last.CacheHit != nil {
+		out = append(out, measure("_cache_hit", "cache hit", "mdi:cached", "%", "", round(*e.Last.CacheHit, 1), nil))
+	}
+	if t := e.Totals; t != nil {
+		prompt := t.PromptTokens
+		if prompt == nil {
+			prompt = t.ReadTokens // llama-server counts only the ones it read
+		}
+		if prompt != nil {
+			out = append(out, total("_prompt_tokens", "prompt tokens", "mdi:import", "tokens", *prompt))
+		}
+		if t.OutputTokens != nil {
+			out = append(out, total("_output_tokens", "output tokens", "mdi:export", "tokens", *t.OutputTokens))
+		}
+		if t.Requests != nil {
+			out = append(out, total("_requests", "requests", "mdi:counter", "requests", *t.Requests))
+		}
+	}
+	return out
+}
+
+// engineAttributes are the engine's slow-changing facts, on its status.
+func engineAttributes(e ai.Engine) map[string]any {
+	a := map[string]any{"kind": e.Kind}
+	if e.Backend != "" {
+		a["backend"] = e.Backend
+	}
+	if e.Version != "" {
+		a["version"] = e.Version
+	}
+	if u, err := url.Parse(e.URL); err == nil && u.Host != "" {
+		a["url"] = u.Host
+	}
+	if e.Kind == ai.KindSwap {
+		a["paused"] = e.State == ai.StatePaused
+	}
+	if e.Live != nil && e.Live.Queued != nil {
+		a["queued"] = *e.Live.Queued
+	}
+	if e.Note != "" {
+		a["error"] = e.Note
+	}
+	var models []map[string]any
+	for _, m := range e.Models {
+		if m.Default {
+			a["default_model"] = m.ID
+		}
+		if len(models) < 12 {
+			x := map[string]any{"id": m.ID, "loaded": m.Loaded}
+			if m.SizeBytes != nil {
+				x["size_gb"] = round(float64(*m.SizeBytes)/1e9, 2)
+			}
+			models = append(models, x)
+		}
+	}
+	if models != nil {
+		a["models"] = models
+	}
+	return a
+}
+
+func modelAttributes(m *ai.Model) map[string]any {
+	if m == nil {
+		return nil
+	}
+	a := map[string]any{}
+	for k, v := range map[string]string{"params": m.Params, "quant": m.Quant, "family": m.Family, "file": m.File} {
+		if v != "" {
+			a[k] = v
+		}
+	}
+	if m.Train != nil {
+		a["context_train"] = *m.Train
+	}
+	if m.ExpiresAt != nil {
+		a["expires_at"] = m.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	if len(a) == 0 {
+		return nil
+	}
+	return a
+}
+
+func rateAttributes(x ai.Rate) map[string]any {
+	a := map[string]any{}
+	if x.Mean10m != nil {
+		a["mean_10m"] = round(*x.Mean10m, 1)
+	}
+	if x.Mean != nil {
+		a["mean"] = round(*x.Mean, 1)
+	}
+	if x.Source != "" {
+		a["source"] = x.Source
+	}
+	if x.Model != "" {
+		a["model"] = x.Model
+	}
+	if x.At != nil {
+		a["at"] = x.At.UTC().Format(time.RFC3339)
+	}
+	return a
+}
+
+// routerSensors are the Mac's model router's.
+func routerSensors(r ai.Router) []Sensor {
+	attrs := map[string]any{}
+	if u, err := url.Parse(r.URL); err == nil && u.Host != "" {
+		attrs["url"] = u.Host
+	}
+	var hosts, down []string
+	for _, h := range r.Hosts {
+		hosts = append(hosts, h.Key)
+		if h.Down {
+			down = append(down, h.Key)
+			if _, ok := attrs["error"]; !ok && h.Error != "" {
+				attrs["error"] = h.Key + ": " + h.Error
+			}
+		}
+	}
+	if hosts != nil {
+		attrs["hosts"] = hosts
+		attrs["down"] = append([]string{}, down...)
+	}
+	if r.Note != "" {
+		attrs["error"] = r.Note
+	}
+	out := []Sensor{{UniqueID: "ai_router", Type: "sensor", Name: "Router", Icon: "mdi:call-split", State: r.State, Attributes: attrs}}
+	total := func(id, name, icon string, v int64) Sensor {
+		return Sensor{UniqueID: id, Type: "sensor", Name: name, Icon: icon, State: v, Unit: "calls", StateClass: "total_increasing"}
+	}
+	if r.State != ai.StateOff {
+		out = append(out,
+			Sensor{UniqueID: "ai_router_calls_live", Type: "sensor", Name: "Router calls in flight", Icon: "mdi:message-processing",
+				State: r.Live, Unit: "calls", StateClass: "measurement"},
+			Sensor{UniqueID: "ai_router_hosts_down", Type: "sensor", Name: "Router hosts down", Icon: "mdi:lan-disconnect",
+				State: r.HostsDown, StateClass: "measurement"})
+	}
+	if r.Calls != nil {
+		out = append(out, total("ai_router_calls", "Router calls", "mdi:counter", *r.Calls))
+	}
+	out = append(out, total("ai_router_fallbacks", "Router fallbacks", "mdi:swap-horizontal", r.Fallbacks),
+		total("ai_router_errors", "Router errors", "mdi:alert-circle-outline", r.Errors))
+	if r.TTFT != nil {
+		out = append(out, Sensor{UniqueID: "ai_router_first_token", Type: "sensor", Name: "Router first token", Icon: "mdi:timer-outline",
+			State: round(*r.TTFT, 2), Unit: "s", DeviceClass: "duration", StateClass: "measurement"})
+	}
+	return out
+}
+
+// aiLine is the menu's one line about the model servers: what the busiest
+// is doing ("AI: Qwen3.6 decode 42 tok/s · 31% of 131K"), else the model
+// loaded, else idle. "" when there's no engine, which hides it.
+func aiLine(s *ai.Snapshot) string {
+	if s == nil || len(s.Engines) == 0 {
+		return ""
+	}
+	rank := func(e ai.Engine) int {
+		switch {
+		case e.Live != nil && e.Live.Phase == ai.PhaseDecode:
+			return 3
+		case e.Live != nil && e.Live.Phase == ai.PhasePrefill:
+			return 2
+		case e.Model != "" && e.State != ai.StateOff:
+			return 1
+		}
+		return 0
+	}
+	var pick *ai.Engine
+	for i := range s.Engines {
+		if r := rank(s.Engines[i]); r > 0 && (pick == nil || r > rank(*pick)) {
+			pick = &s.Engines[i]
+		}
+	}
+	if pick == nil {
+		return "AI: idle"
+	}
+	model := pick.Model
+	if l := pick.Live; model == "" && l != nil && l.Current != nil {
+		model = l.Current.Model
+	}
+	line := "AI: " + shortModel(model)
+	if rank(*pick) == 1 {
+		return line
+	}
+	phase, rate := ai.PhaseDecode, pick.Live.Decode
+	if pick.Live.Phase == ai.PhasePrefill {
+		phase, rate = ai.PhasePrefill, pick.Live.Prefill
+	}
+	line += " " + phase
+	if rate != nil {
+		line += fmt.Sprintf(" %.0f tok/s", *rate)
+	}
+	if c := pick.Context; c != nil && c.Window != nil && *c.Window > 0 {
+		k := fmt.Sprintf("%dK", int(math.Round(float64(*c.Window)/1000)))
+		if c.Fill != nil {
+			line += fmt.Sprintf(" · %.0f%% of %s", *c.Fill, k)
+		} else {
+			line += " · " + k
+		}
+	}
+	return line
+}
+
+var sizePart = regexp.MustCompile(`(?i)^(\d+(\.\d+)?[bm]|a\d+(\.\d+)?b|ud|i?q\d.*|f16|bf16|f32|gguf|instruct|it)$`)
+
+// shortModel is a model's family name: Qwen3.6 for
+// Qwen3.6-35B-A3B-UD-Q4_K_M or qwen3.6:35b-mac.
+func shortModel(id string) string {
+	id, _, _ = strings.Cut(id, ":")
+	parts := strings.Split(id, "-")
+	keep := parts[:1]
+	for _, p := range parts[1:] {
+		if sizePart.MatchString(p) {
+			break
+		}
+		keep = append(keep, p)
+	}
+	s := strings.Join(keep, "-")
+	if r := []rune(s); len(r) > 24 {
+		s = string(r[:23]) + "…"
+	}
+	return s
+}
+
+// liveMessage is familiar/<id>/ai/live: what each engine is doing, with u's
+// engine as u has it (newer than the snapshot), and whether any is busy.
+func liveMessage(s *ai.Snapshot, u *ai.LiveUpdate) (liveMsg, bool) {
+	m := liveMsg{V: 1, At: time.Now(), Engines: []liveEngine{}}
+	if u != nil {
+		m.At = u.At
+	}
+	if s == nil {
+		return m, false
+	}
+	busy := false
+	for _, e := range s.Engines {
+		l := ai.Live{Phase: ai.PhaseIdle}
+		if e.Live != nil {
+			l = *e.Live
+		}
+		if u != nil && u.Engine == e.Name {
+			l = u.Live
+		}
+		busy = busy || l.Phase == ai.PhasePrefill || l.Phase == ai.PhaseDecode
+		m.Engines = append(m.Engines, liveEngine{Name: e.Name, Model: e.Model, Live: l, Context: e.Context})
+	}
+	m.Busy = busy
+	return m, busy
+}
+
+type liveMsg struct {
+	V       int          `json:"v"`
+	At      time.Time    `json:"at"`
+	Busy    bool         `json:"busy"`
+	Engines []liveEngine `json:"engines"`
+}
+
+type liveEngine struct {
+	Name  string `json:"name"`
+	Model string `json:"model,omitempty"`
+	ai.Live
+	Context *ai.Context `json:"context,omitempty"`
+}
