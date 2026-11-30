@@ -34,6 +34,8 @@ On Windows and macOS each `Disk` sensor also carries the health of the physical 
 
 **Activity** is `Busy` when the median CPU or GPU load over the last four readings (two minutes) is at or above a threshold: 25% CPU or 20% GPU by default. Memory isn't counted, because apps keep memory while idle. A `history_stats` helper in Home Assistant can turn it into hours busy per day.
 
+A computer running local model servers (Ollama, llama.cpp, LocalAI's fronts and router) also gets their sensors, and on a Mac the agent harnesses' conversations: see [AI engines](#ai-engines).
+
 Readings stop while a computer sleeps. Over MQTT its sensors go unavailable about 45 seconds later (its Last Will, below). With mobile_app Home Assistant keeps the last value, so a template helper that checks how recent the last report is (`last_reported`) is useful for an on/off status.
 
 ## Install
@@ -119,6 +121,72 @@ The discovery goes out again whenever it changes (a sensor appears, or Activity'
 2. `familiar setup --mqtt-url … --name … --entity-prefix <prefix> --mqtt-password-stdin`, then `familiar install` to start it again.
 
 An entity that got `_2` anyway can be renamed in its settings.
+
+## AI engines
+
+familiar also reports this computer's local model servers: what's loaded, how full its context is, how fast it reads a prompt (prefill) and writes a reply (decode), its time to first token and its token counts. On a Mac it also reports the router that LocalAI runs there, and what the agent harnesses' conversations (Hermes, OpenCode, claude-local) are doing. It reads them in the background, once a second while a server is busy and every 5 seconds otherwise (the router every 15); each reading copies what was last read, so a slow server never holds one up.
+
+**GET only, never loads a model.** On these servers the wrong request loads one: a swap.py front hands any path it doesn't handle to its default model, a llama.cpp router loads a model it's asked about by name, and the Mac's router forwards any other path as a model call. So familiar only sends `GET`, for a fixed list of paths per kind of server and never a query string. It follows no redirects, waits at most 2 seconds and reads at most 4 MB.
+
+| Kind | Paths it reads |
+|---|---|
+| `swap` (LocalAI's swap.py front) | `/swap`, `/stats`, `/v1/models`, `/health`, `/slots`, `/metrics`, `/props` |
+| `ollama` | `/v1/models`, `/api/version`, `/api/ps`, `/api/tags` |
+| `llama` (a llama-server) | `/v1/models`, `/health`, `/props`, `/slots`, `/metrics` |
+| `llama-router` (Hermes's llama.cpp) | `/v1/models`, `/models`, `/health` |
+| `llama-child` (the server Hermes's llama.cpp starts for a loaded model) | `/props`, `/slots`, `/metrics` |
+| `router` (LocalAI's router on the Mac) | `/router/state` |
+
+A front is asked `/swap` on every read and `/stats` every 5 seconds. Only while it has a model loaded is it asked anything else: `/health` every 5 seconds, which names the server behind it, and what that server reports: PolyStrata's `/metrics`, `/slots` and `/props`, llama-server's `/props`, `/slots` and `/metrics`, or the MLX server's `/slots`. If the model unloads in between, the front answers those itself and loads nothing.
+
+**Discovery.** Besides the servers in `ai_engines`, familiar looks on fixed ports on this computer, never a scan: Ollama on 11434, the fronts on 11435 (rgb's) and 18441 (the Mac's), and on a Mac the router on 11430. Hermes's llama.cpp changes ports, so it's found from `base_url` in `~/.hermes/runtimes/llamacpp/server.json`, which must name this computer. The first request to a port is `GET /v1/models` (to the router, `/router/state`), and nothing else is asked until the answer has the shape of the kind expected. A port that answers like something else is logged once and left alone. Empty ports are tried again every minute. A model Hermes has loaded runs in a server of its own, whose port comes from `/models` and must be on this computer.
+
+**Sensors.** Each server is `ai_<name>`: `ai_ollama`, `ai_front`, `ai_hermes`, or a configured server's own name. It gets only the sensors its kind can fill:
+
+| Sensor | |
+|---|---|
+| `<server>` (`Ollama`, `Model front`, `llama.cpp`, `Hermes llama.cpp`) | `off`, `paused`, `loading`, `unloaded`, `idle` or `busy`. Attributes: `kind`, `backend`, `version`, `url` (host:port), `default_model`, `paused`, `queued`, `error`, and up to 12 `models` with their sizes |
+| `<server> busy` | on while a request runs. Ollama says nothing live itself, so it has this only when the Mac's router carries its calls |
+| `<server> model`, `model size` | the loaded model, and its size in GB. Attributes: `params`, `quant`, `family`, `context_train`, `file`, `expires_at` |
+| `<server> context`, `context used`, `context fill` | the window, the tokens in use, and % |
+| `<server> prefill speed`, `decode speed` | tok/s, from the last request. Attributes: `mean_10m`, `mean`, `source` (`engine`, `front`, `router` or `sampled`), `model`, `at` |
+| `<server> first token`, `cache hit` | the last request's seconds to its first token, and % of its prompt served from cache |
+| `<server> prompt tokens`, `output tokens`, `requests` | totals since the server started |
+| `Router`, `Router calls in flight`, `Router calls`, `Router fallbacks`, `Router errors`, `Router hosts down`, `Router first token` | the Mac's router: `off`, `idle` or `busy` (attributes `hosts`, `down`, `error`), calls now and since it started, fallbacks and errors since familiar started, hosts down, and the newest call's time to first token |
+| `Hermes sessions`, `OpenCode sessions`, `claude-local sessions` | on a Mac, for each harness found there: sessions active in the last 15 minutes and not ended, subagents apart. Attributes: `sessions_24h`, `subagents_active`, `model`, `error` (unknown when its store can't be read) |
+| `<harness> context used`, `context fill` | the latest active session's, as of its last call. Attribute: `window` |
+
+Names and icons never change with the state, and nothing is made per model or per session, so the device's entities stay fixed. A sensor whose value isn't known this time (no model loaded, no active session) shows as unknown.
+
+**Topics** (MQTT only; the ACL above already allows them):
+
+| Topic | |
+|---|---|
+| `familiar/<device_id>/ai` | The snapshot, `"v": 1`: each server's state, models, context, what it's doing, its last requests, totals, speeds and speed history; and the router. Retained, QoS 1, with each reading and when a request ends, at most every 5 seconds. |
+| `familiar/<device_id>/ai/live` | `"v": 1`: each server's phase (`prefill`, `decode` or `idle`), its current request and speeds. QoS 0, not retained: once a second while any server is busy, and once more when none is. |
+| `familiar/<device_id>/ai/sessions` | A Mac's conversations, `"v": 1`: per harness, its active sessions and the latest one's context; per session updated in the last day (newest first, at most 50), its harness, id, parent, model, origin (host:port), project folder, times, turns, calls, tokens (`in`, `out`, `cache_read`, `cache_write`, `reasoning`), context (`used`, `window`, `fill`), compactions and last call. Retained, QoS 1, with each reading. |
+
+**Conversations** are read on a Mac every 15 seconds, from each harness's own store:
+
+- **Hermes** (`~/.hermes/state.db`) and **OpenCode** (`~/.local/share/opencode/opencode.db`): with macOS's `sqlite3 -readonly`, through a read-only address, with fixed `SELECT`s that return only numbers, ids, model names, the server's address and the folder's name. Message text never leaves SQLite. Their windows come from Hermes's `config.yaml` (of which only `context_length`, `api`, `base_url` and `default` are kept) and `context_length_cache.yaml`, and from OpenCode's `opencode.json` (only `baseURL` and `limit.context`).
+- **claude-local** (`~/.claude-local/projects/`): the conversation files changed in the last 12 hours, each read from where the last read stopped. Each line is decoded into ids, times, the model, the stop reason, token counts and compaction sizes, and nothing else. The window is `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in `~/.claude-local/settings.json`.
+
+**Settings**, in `config.json` or as variables:
+
+| Setting | Variable | |
+|---|---|---|
+| `ai` | `FAMILIAR_AI` | report the model servers. On unless `false` |
+| `ai_probe` | `FAMILIAR_AI_PROBE` | look on the usual ports, and for Hermes's server. On unless `false` |
+| `ai_engines` | `FAMILIAR_AI_ENGINES` | servers to read besides those: `[{"name": "gemma", "kind": "llama", "url": "http://127.0.0.1:8080", "context": 65536}]`, or `gemma=llama@http://127.0.0.1:8080,…`. The kind is `swap`, `ollama` or `llama`; the address is the server alone, with no path or password; `context` is the window, for a server that doesn't say |
+| `ai_sessions` | `FAMILIAR_AI_SESSIONS` | read the agent harnesses' conversations. On a Mac unless `false`; nowhere else |
+| `ai_poll_seconds` | `FAMILIAR_AI_POLL_SECONDS` | how often a busy server is read. 1 |
+| `ai_dashboard_url` | `FAMILIAR_AI_DASHBOARD_URL` | what the menu's AI line opens, e.g. ai-dash at `http://monochrome:7788` |
+
+A wrong `ai_engines` entry turns off only that server: familiar logs why (without the address) and reports everything else.
+
+`familiar ai` prints the snapshot once and sends nothing; it needs no setup. `--watch` prints it every 2 seconds, and `--sessions` prints the conversations instead (every 15 seconds with `--watch`). `familiar once` prints the snapshot after the reading. The menu has one AI line, for the busiest server: "AI: Qwen3.6 decode 42 tok/s · 31% of 131K".
+
+**Privacy.** familiar keeps, logs and sends metadata only: counts, sizes, times, ids, model names, addresses and folder names. No prompt or reply text, and no conversation titles (they're written from prompts). Hermes's server key is read from its `server.json` only when that server answers 401, is kept in memory, goes only to Hermes's server and the model server it started on this computer, and is never logged.
 
 ## Container
 
