@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -353,4 +354,246 @@ func engineNamed(t *testing.T, s *Snapshot, name string) Engine {
 	}
 	t.Fatalf("no engine %s in %+v", name, s.Engines)
 	return Engine{}
+}
+
+// fakeHermes answers like Hermes's llama.cpp router: /health to anyone,
+// /models and /v1/models only with its key. Anything else could load a model
+// on a router, and is counted: a request naming a model, any other path or
+// method, a query string.
+type fakeHermes struct {
+	srv  *httptest.Server
+	file string // its server.json
+
+	mu     sync.Mutex
+	key    string
+	state  string // unloaded, loading or loaded
+	child  string // the loaded model's server
+	down   bool
+	loads  []string
+	reqs   []string // each request, with "+key" when it carried the key
+	models []string
+}
+
+const hermesModel = "Qwen3.6-35B-A3B-UD-Q4_K_M"
+
+func newFakeHermes(t *testing.T, file, key string) *fakeHermes {
+	f := &fakeHermes{file: file, key: key, state: "unloaded", models: []string{hermesModel, "gemma-4-26B"}}
+	f.srv = httptest.NewServer(f)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeHermes) set(fn func(f *fakeHermes)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
+}
+
+// writeFile records the server in server.json, as Hermes does when it
+// starts one, dated at so the change shows.
+func (f *fakeHermes) writeFile(t *testing.T, at time.Time) {
+	t.Helper()
+	f.mu.Lock()
+	body := fmt.Sprintf(`{"base_url":%q,"api_key":%q,"pid":4242,"create_time":1796050000.5,"executable":"/opt/llama/llama-server"}`, f.srv.URL+"/v1", f.key)
+	f.mu.Unlock()
+	if err := os.WriteFile(f.file, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(f.file, at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *fakeHermes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down {
+		if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+			conn.Close()
+		}
+		return
+	}
+	req := r.Method + " " + r.URL.RequestURI()
+	keyed := r.Header.Get("Authorization") == "Bearer "+f.key
+	if keyed {
+		f.reqs = append(f.reqs, req+" +key")
+	} else {
+		f.reqs = append(f.reqs, req)
+	}
+	named := false
+	for _, m := range f.models {
+		named = named || strings.Contains(r.URL.RequestURI(), m)
+	}
+	if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.URL.ForceQuery || named ||
+		(r.URL.Path != "/health" && r.URL.Path != "/models" && r.URL.Path != "/v1/models") {
+		f.loads = append(f.loads, req)
+		reply(w, 400, map[string]any{"error": "fake: that could have loaded a model"})
+		return
+	}
+	if r.URL.Path == "/health" {
+		reply(w, 200, map[string]any{"status": "ok"})
+		return
+	}
+	if !keyed {
+		reply(w, 401, map[string]any{"error": map[string]any{"code": 401, "message": "Invalid API Key", "type": "authentication_error"}})
+		return
+	}
+	var data []any
+	for i, m := range f.models {
+		status, port := "unloaded", "0"
+		if i == 0 && f.state != "unloaded" {
+			status = f.state
+			if f.state == "loaded" {
+				_, port, _ = strings.Cut(strings.TrimPrefix(f.child, "http://127.0.0.1"), ":")
+			}
+		}
+		data = append(data, map[string]any{"id": m, "object": "model", "owned_by": "llamacpp", "created": 1796050715, "aliases": []any{},
+			"tags": []any{}, "architecture": map[string]any{"input_modalities": []any{"text"}},
+			"status": map[string]any{"value": status, "preset": "[" + m + "]", "args": []any{"--host", "127.0.0.1", "--jinja", "--metrics",
+				"--port", port, "--ctx-size", "262144", "--model", "/models/" + m + ".gguf", "--mmproj", "/models/mmproj.gguf"}}})
+	}
+	reply(w, 200, map[string]any{"object": "list", "data": data})
+}
+
+func (f *fakeHermes) violations() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.loads...)
+}
+
+func (f *fakeHermes) requests() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.reqs...)
+}
+
+// fakeChild is the llama-server a router started for its loaded model. It
+// answers /props, /slots and /metrics; anything else is counted.
+type fakeChild struct {
+	srv *httptest.Server
+
+	mu    sync.Mutex
+	slot  map[string]any
+	prom  string
+	bad   []string
+	paths []string
+}
+
+func newFakeChild(t *testing.T) *fakeChild {
+	f := &fakeChild{prom: llamaProm}
+	f.setSlot(0, 0, 0, 0, false)
+	f.srv = httptest.NewServer(f)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeChild) setSlot(task, read, cache, dec int, busy bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.slot = map[string]any{"id": 0, "id_task": task, "n_ctx": 131072, "is_processing": busy, "n_prompt_tokens": read + dec,
+		"n_prompt_tokens_processed": read - cache, "n_prompt_tokens_cache": cache, "next_token": []any{map[string]any{"n_decoded": dec}}}
+}
+
+func (f *fakeChild) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.paths = append(f.paths, r.URL.Path)
+	if r.Method != http.MethodGet || r.URL.RawQuery != "" {
+		f.bad = append(f.bad, r.Method+" "+r.URL.RequestURI())
+		w.WriteHeader(400)
+		return
+	}
+	switch r.URL.Path {
+	case "/props":
+		reply(w, 200, map[string]any{"default_generation_settings": map[string]any{"n_ctx": 131072}, "total_slots": 1,
+			"model_path": "/models/" + hermesModel + ".gguf", "build_info": "b9990-hermes"})
+	case "/slots":
+		reply(w, 200, []any{f.slot})
+	case "/metrics":
+		w.Header().Set("content-type", "text/plain; version=0.0.4")
+		fmt.Fprint(w, f.prom)
+	default:
+		f.bad = append(f.bad, r.Method+" "+r.URL.RequestURI())
+		w.WriteHeader(404)
+	}
+}
+
+func (f *fakeChild) violations() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.bad...)
+}
+
+// fakeRouter answers like LocalAI's router: GET /router/state, and nothing
+// else. Any other request is one it would have forwarded as a model call,
+// and is counted.
+type fakeRouter struct {
+	srv *httptest.Server
+	clk *clock
+
+	mu     sync.Mutex
+	hosts  []map[string]any
+	live   []map[string]any
+	recent []map[string]any // oldest first; served newest first, as the router does
+	down   bool
+	calls  []string
+	paths  []string
+}
+
+func newFakeRouter(t *testing.T, clk *clock, hosts map[string]string) *fakeRouter {
+	f := &fakeRouter{clk: clk}
+	for _, k := range []string{"mac", "rgb", "mac-llama", "mac-mlx"} {
+		if o, ok := hosts[k]; ok {
+			f.hosts = append(f.hosts, map[string]any{"key": k, "origin": o, "down": false, "downSince": nil, "lastError": nil})
+		}
+	}
+	f.srv = httptest.NewServer(f)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeRouter) set(fn func(f *fakeRouter)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
+}
+
+func (f *fakeRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down {
+		if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+			conn.Close()
+		}
+		return
+	}
+	f.paths = append(f.paths, r.URL.RequestURI())
+	if r.Method != http.MethodGet || r.URL.RequestURI() != "/router/state" {
+		f.calls = append(f.calls, r.Method+" "+r.URL.RequestURI())
+		reply(w, 502, map[string]any{"error": map[string]any{"type": "router_error"}})
+		return
+	}
+	recent := []any{}
+	for i := len(f.recent) - 1; i >= 0; i-- {
+		recent = append(recent, f.recent[i])
+	}
+	live := []any{}
+	for _, c := range f.live {
+		live = append(live, c)
+	}
+	reply(w, 200, map[string]any{"now": f.clk.Now().UnixMilli(), "hosts": f.hosts, "live": live, "recent": recent})
+}
+
+// call is a router call record, started ago before now on host.
+func (f *fakeRouter) call(id int, host, model string, ago time.Duration) map[string]any {
+	start := f.clk.Now().Add(-ago).UnixMilli()
+	return map[string]any{"id": id, "start": start, "method": "POST", "path": "/v1/chat/completions", "agent": "hermes/1.0",
+		"requested": model, "effort": "high", "model": model, "host": host, "fallback": nil, "status": nil, "first": nil, "end": nil,
+		"events": 0, "bytes": 0, "error": nil, "unloaded": nil, "sampled": nil, "finish": nil, "out": nil}
+}
+
+func (f *fakeRouter) violations() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
 }

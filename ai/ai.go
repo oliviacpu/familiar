@@ -1,6 +1,7 @@
 // Package ai reads this machine's local model servers (LocalAI's swap.py
-// fronts, Ollama, llama-server) for Familiar: what's loaded, how full its
-// context is, and how fast it reads and writes.
+// fronts, Ollama, llama-server, Hermes's llama.cpp) and the Mac's model
+// router for Familiar: what's loaded, how full its context is, and how fast
+// it reads and writes.
 //
 // It only ever sends GET requests, for a fixed list of paths per kind of
 // server (client.go), and checks what a server is before asking it anything
@@ -49,6 +50,9 @@ func CheckEngines(es []EngineConfig) error {
 		if !engineName.MatchString(e.Name) {
 			return fmt.Errorf("ai_engines: name %q may only have a-z, 0-9 and _ (at most 32)", e.Name)
 		}
+		if e.Name == "router" {
+			return errors.New("ai_engines: router is the Mac's model router's name; pick another")
+		}
 		if seen[e.Name] {
 			return fmt.Errorf("ai_engines: %s is named twice", e.Name)
 		}
@@ -74,18 +78,22 @@ const (
 
 // Collector reads the engines in the background and keeps a snapshot.
 type Collector struct {
-	cfg     Config
-	now     func() time.Time
-	logf    func(string, ...any)
-	poll    time.Duration
-	idle    time.Duration
-	reprobe time.Duration
+	cfg        Config
+	now        func() time.Time
+	logf       func(string, ...any)
+	poll       time.Duration
+	idle       time.Duration
+	reprobe    time.Duration
+	routerIdle time.Duration
+	hermes     *hermesCand
 
 	mu      sync.Mutex
-	engines []*engine
+	engines []*engine // the router too, which the snapshot shows apart
 	cands   []*candidate
 	views   map[*engine]Engine
 	ready   bool
+	router  *Router // the router's last read
+	routed  *routed // and the calls in it, for the engines it sends them to
 }
 
 type candidate struct {
@@ -103,12 +111,14 @@ type engine struct {
 	cl       *client
 	verified bool
 	logged   bool
-	ids      []string // from /v1/models
+	list     listing // from /v1/models
 	seenAt   time.Time
 
 	front  frontState
 	ollama ollamaState
 	llama  llamaState
+	hermes *hermesState // Hermes's llama.cpp, followed through its server.json
+	rt     routerTrack  // the Mac's router
 	sizes  map[string]*int64
 
 	samp       *sampler // nil for Ollama, which reports nothing live
@@ -119,7 +129,7 @@ type engine struct {
 
 func (c *Collector) newEngine(ec EngineConfig, cl *client) *engine {
 	e := &engine{cfg: ec, cl: cl}
-	if ec.Kind == KindSwap || ec.Kind == KindLlama {
+	if ec.Kind == KindSwap || ec.Kind == KindLlama || ec.Kind == KindLlamaRouter {
 		e.samp = newSampler(c.poll, "llama-server")
 	}
 	if ec.Kind == KindSwap {
@@ -134,30 +144,34 @@ func (c *Collector) newEngine(ec EngineConfig, cl *client) *engine {
 	return e
 }
 
-// New makes a collector. Engines that fail CheckEngines are left out.
+// New makes a collector. Engines that fail CheckEngines are left out, and
+// so is a second engine with a name or address already taken.
 func New(cfg Config) *Collector {
 	c := &Collector{cfg: cfg, now: time.Now, logf: cfg.Logf, poll: cfg.Poll, idle: idleEvery, reprobe: reprobeEvery,
-		views: map[*engine]Engine{}}
+		routerIdle: routerIdle, views: map[*engine]Engine{}}
 	if c.logf == nil {
 		c.logf = log.Printf
 	}
 	if c.poll <= 0 {
 		c.poll = time.Second
 	}
-	taken := map[string]bool{}
+	taken, named := map[string]bool{}, map[string]bool{}
 	for _, ec := range cfg.Engines {
-		if CheckEngines([]EngineConfig{ec}) != nil || taken[hostPort(ec.URL)] {
+		if CheckEngines([]EngineConfig{ec}) != nil || taken[hostPort(ec.URL)] || named[ec.Name] {
 			continue
 		}
 		cl, _ := newClient(ec.Kind, ec.URL)
 		c.engines = append(c.engines, c.newEngine(ec, cl))
-		taken[hostPort(ec.URL)] = true
+		taken[hostPort(ec.URL)], named[ec.Name] = true, true
 	}
 	if cfg.Probe {
 		for _, ec := range loopback {
 			if !taken[hostPort(ec.URL)] {
 				c.cands = append(c.cands, &candidate{cfg: ec})
 			}
+		}
+		if p := hermesFile(); p != "" {
+			c.hermes = &hermesCand{path: p}
 		}
 	}
 	return c
@@ -249,7 +263,7 @@ func (c *Collector) probe(ctx context.Context) []*engine {
 		if err != nil {
 			continue
 		}
-		v, ids := verify(ctx, cl)
+		v, l := verify(ctx, cl)
 		switch v {
 		case unreachable:
 			cand.logged = false
@@ -272,10 +286,13 @@ func (c *Collector) probe(ctx context.Context) []*engine {
 			}
 		}
 		e := c.newEngine(ec, cl)
-		e.verified, e.ids = true, ids
+		e.verified, e.list = true, l
 		c.engines = append(c.engines, e)
 		c.mu.Unlock()
 		c.logf("ai: found %s (%s) at %s", ec.Name, ec.Kind, ec.URL)
+		found = append(found, e)
+	}
+	if e := c.probeHermes(ctx); e != nil {
 		found = append(found, e)
 	}
 	return found
@@ -288,12 +305,25 @@ var errUnexpected = errors.New("unexpected answer")
 func (c *Collector) refresh(ctx context.Context, e *engine, onLive func(LiveUpdate)) time.Duration {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.cfg.Kind == KindRouter {
+		return c.refreshRouter(ctx, e, onLive)
+	}
 	now := c.now()
+	if e.hermes != nil {
+		c.followHermes(e, now, onLive)
+		if e.hermes.gone != "" { // nothing is asked of a server Hermes no longer names
+			v := Engine{Name: e.cfg.Name, Kind: e.cfg.Kind, URL: e.cl.url(), State: StateOff, Note: e.hermes.gone}
+			e.verified = false
+			c.dropChild(e, now, onLive)
+			c.offline(e, &v, now)
+			return c.idle
+		}
+	}
 	v := Engine{Name: e.cfg.Name, Kind: e.cfg.Kind, URL: e.cl.url(), State: StateOff}
 	if !e.verified {
-		switch verdict, ids := verify(ctx, e.cl); verdict {
+		switch verdict, l := verify(ctx, e.cl); verdict {
 		case verified:
-			e.verified, e.logged, e.ids = true, false, ids
+			e.verified, e.logged, e.list = true, false, l
 		case unreachable:
 			v.Note = "not answering"
 			c.offline(e, &v, now)
@@ -317,10 +347,15 @@ func (c *Collector) refresh(ctx context.Context, e *engine, onLive func(LiveUpda
 		err = c.refreshOllama(ctx, e, now, &v)
 	case KindLlama:
 		next, err = c.refreshLlama(ctx, e, now, &v, onLive)
+	case KindLlamaRouter:
+		next, err = c.refreshHermes(ctx, e, now, &v, onLive)
 	}
 	if err != nil {
 		// Down, or something else now: check what it is again before asking anything more.
 		e.verified = false
+		if e.hermes != nil {
+			c.dropChild(e, now, onLive)
+		}
 		v = Engine{Name: e.cfg.Name, Kind: e.cfg.Kind, URL: e.cl.url(), State: StateOff, Note: "not answering"}
 		c.offline(e, &v, now)
 		return c.idle
@@ -343,9 +378,20 @@ func (c *Collector) offline(e *engine, v *Engine, now time.Time) {
 }
 
 // finishView adds what's kept across reads: what's running, the speed
-// history, the last requests from the best source, and the speeds.
+// history, the last requests from the best source, and the speeds. The
+// router's records count for an engine that reports nothing live itself
+// (Ollama), and for one that does once they carry the reply's timings.
 func (c *Collector) finishView(e *engine, v *Engine, now time.Time) {
 	bySource := map[string][]Request{SourceFront: e.front.requests}
+	c.mu.Lock()
+	r := c.routed
+	c.mu.Unlock()
+	if routedRecs := r.requests(r.keysFor(e.cfg.URL), e.samp != nil); len(routedRecs) > 0 {
+		for _, q := range routedRecs {
+			e.book.record(now, q)
+		}
+		bySource[SourceRouter] = routedRecs
+	}
 	if e.samp != nil {
 		live, hist, sampled := e.samp.view()
 		if live.Current != nil {
@@ -420,6 +466,8 @@ func (c *Collector) publish(e *engine, v Engine) {
 }
 
 // Snapshot is a copy of what was last read, or nil before the first read.
+// An engine the router sends calls to shows what the router says runs on it
+// when it can't say itself (Ollama).
 func (c *Collector) Snapshot() *Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -428,9 +476,39 @@ func (c *Collector) Snapshot() *Snapshot {
 	}
 	s := &Snapshot{V: 1, At: c.now(), Engines: []Engine{}}
 	for _, e := range c.engines {
-		if v, ok := c.views[e]; ok {
-			s.Engines = append(s.Engines, v)
+		v, ok := c.views[e]
+		if !ok || e.cfg.Kind == KindRouter {
+			continue
 		}
+		if keys := c.routed.keysFor(v.URL); len(keys) > 0 {
+			v.Routed = true
+			if e.samp == nil {
+				routedLive(&v, c.routed.liveOn(keys))
+			}
+		}
+		s.Engines = append(s.Engines, v)
+	}
+	if c.router != nil {
+		r := *c.router
+		r.Hosts = append([]RouterHost(nil), r.Hosts...)
+		s.Router = &r
 	}
 	return s
+}
+
+// routedLive gives an engine the router's view of what runs on it.
+func routedLive(v *Engine, l *Live) {
+	if l == nil {
+		v.Live = &Live{Phase: PhaseIdle}
+		return
+	}
+	c := *l
+	if l.Current != nil {
+		cur := *l.Current
+		c.Current = &cur
+	}
+	v.Live, v.Busy = &c, true
+	if v.State == StateIdle || v.State == StateUnloaded {
+		v.State = StateBusy
+	}
 }

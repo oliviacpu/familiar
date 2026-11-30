@@ -127,7 +127,7 @@ func TestDiscovery(t *testing.T) {
 			t.Error("Ollama's port is probed besides the configured engine")
 		}
 	}
-	if len(c2.cands) != 2 || len(c2.engines) != 1 {
+	if len(c2.cands) != len(loopback)-1 || len(c2.engines) != 1 { // the router is a candidate on the Mac
 		t.Errorf("%d candidates, %d engines", len(c2.cands), len(c2.engines))
 	}
 	if c3 := New(Config{}); len(c3.cands) != 0 {

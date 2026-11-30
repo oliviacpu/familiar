@@ -1,0 +1,222 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const fakeKey = "fake-key-not-real-0123456789abcd"
+
+// hermesCollector finds Hermes's server through a server.json in a temp
+// folder.
+func hermesCollector(t *testing.T, clk *clock) (*Collector, *fakeHermes, *fakeChild, *[]string) {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "server.json")
+	h := newFakeHermes(t, file, fakeKey)
+	child := newFakeChild(t)
+	h.set(func(f *fakeHermes) { f.child = child.srv.URL })
+	h.writeFile(t, clk.Now())
+	c, logs := testCollector(t, clk, nil, nil)
+	c.hermes = &hermesCand{path: file}
+	return c, h, child, logs
+}
+
+func TestHermes(t *testing.T) {
+	clk := newClock()
+	c, h, child, logs := hermesCollector(t, clk)
+	read := func() Engine {
+		t.Helper()
+		clk.add(idleEvery)
+		for _, e := range slices.Clone(c.engines) {
+			c.refresh(context.Background(), e, nil)
+		}
+		return engineNamed(t, c.Snapshot(), "hermes")
+	}
+
+	// Nothing loaded: the router's own paths only, and the key only after its 401.
+	v := engineNamed(t, ptr(c.Once(context.Background())), "hermes")
+	if v.State != StateUnloaded || v.Kind != KindLlamaRouter || v.Model != "" || v.Context != nil || len(v.Models) != 2 || v.URL != h.srv.URL {
+		t.Errorf("unloaded: %+v", v)
+	}
+	if m := v.Models[0]; m.ID != hermesModel || m.Loaded || m.File != hermesModel+".gguf" || m.Context != nil {
+		t.Errorf("model: %+v", m)
+	}
+	if got := h.requests(); len(got) != 4 || got[0] != "GET /v1/models" || got[1] != "GET /v1/models +key" || got[2] != "GET /health +key" || got[3] != "GET /models +key" {
+		t.Errorf("asked %v", got)
+	}
+
+	h.set(func(f *fakeHermes) { f.state = "loading" })
+	if v = read(); v.State != StateLoading {
+		t.Errorf("loading: %+v", v)
+	}
+
+	// Loaded: its own server is read for the window, the slot and the counters.
+	h.set(func(f *fakeHermes) { f.state = "loaded" })
+	child.setSlot(3, 20000, 0, 0, false)
+	v = read()
+	if v.State != StateIdle || v.Model != hermesModel || v.Version != "b9990-hermes" || *v.Context.Window != 131072 || *v.Context.Used != 20000 {
+		t.Errorf("loaded: %+v %+v", v, v.Context)
+	}
+	if m := v.Models[0]; !m.Loaded || m.File != hermesModel+".gguf" || *m.Context != 131072 {
+		t.Errorf("loaded model: %+v", m)
+	}
+	if v.Totals == nil || *v.Totals.OutputTokens != 9000 {
+		t.Errorf("totals: %+v", v.Totals)
+	}
+	child.setSlot(4, 30000, 20000, 0, true)
+	if v = read(); v.State != StateBusy || v.Live.Phase != PhasePrefill {
+		t.Errorf("reading: %+v %+v", v, v.Live)
+	}
+	child.setSlot(4, 30000, 20000, 25, true)
+	if v = read(); v.Live.Phase != PhaseDecode || *v.Context.Used != 30025 {
+		t.Errorf("writing: %+v %+v", v.Live, v.Context)
+	}
+	child.setSlot(4, 30000, 20000, 60, false)
+	if v = read(); v.State != StateIdle || v.Last == nil || !is(v.Last.Output, 25) { // what the last busy read saw
+		t.Errorf("done: %+v %+v", v, v.Last)
+	}
+
+	// Hermes gives its server a new key: the next 401 reads the file again.
+	h.set(func(f *fakeHermes) { f.key = fakeKey + "-2" })
+	h.writeFile(t, clk.Now().Add(time.Second))
+	if v = read(); v.State != StateIdle || v.Model != hermesModel {
+		t.Errorf("after a new key: %+v", v)
+	}
+
+	// Hermes starts its server again on another port: followed, and checked first.
+	moved := newFakeHermes(t, h.file, fakeKey+"-3")
+	moved.set(func(f *fakeHermes) { f.child = child.srv.URL })
+	moved.writeFile(t, clk.Now().Add(2*time.Second))
+	if v = read(); v.URL != moved.srv.URL || v.State != StateUnloaded {
+		t.Errorf("moved: %+v", v)
+	}
+	if got := moved.requests(); len(got) < 2 || got[0] != "GET /v1/models" || got[1] != "GET /v1/models +key" {
+		t.Errorf("the moved server was asked %v", got)
+	}
+
+	// server.json naming another machine, or gone: nothing is asked of anyone.
+	before := len(moved.requests())
+	os.WriteFile(h.file, []byte(`{"base_url":"http://192.0.2.7:8080/v1","api_key":"`+fakeKey+`"}`), 0o600)
+	os.Chtimes(h.file, clk.Now().Add(3*time.Second), clk.Now().Add(3*time.Second))
+	if v = read(); v.State != StateOff || !strings.Contains(v.Note, "another machine") {
+		t.Errorf("elsewhere: %+v", v)
+	}
+	os.Remove(h.file)
+	if v = read(); v.State != StateOff || !strings.Contains(v.Note, "gone") {
+		t.Errorf("gone: %+v", v)
+	}
+	if n := len(moved.requests()); n != before {
+		t.Errorf("asked %d more requests after server.json stopped naming it", n-before)
+	}
+
+	for name, bad := range map[string][]string{"router": h.violations(), "moved router": moved.violations(), "child": child.violations()} {
+		if len(bad) > 0 {
+			t.Errorf("%s: %v", name, bad)
+		}
+	}
+	out, _ := json.Marshal(c.Snapshot())
+	if strings.Contains(string(out), fakeKey) || strings.Contains(strings.Join(*logs, "\n"), fakeKey) {
+		t.Error("the key got into the snapshot or the log")
+	}
+}
+
+func TestRouterModels(t *testing.T) {
+	ms, ok := parseRouterModels([]byte(`{"object":"list","data":[
+		{"id":"a","status":{"value":"loaded","args":["--host","127.0.0.1","--port","50123","-c","65536","-m","/m/a.gguf"]}},
+		{"id":"b","status":{"value":"loading","args":["--port=50124","--ctx-size=8192","--model=C:\\m\\b.gguf"]}},
+		{"id":"c","status":{"value":"unloaded","args":["--port","0",7,"--ctx-size","x"]}},
+		{"id":"d"}]}`))
+	if !ok || len(ms) != 4 {
+		t.Fatalf("%v %+v", ok, ms)
+	}
+	if a := ms[0]; a.status != "loaded" || a.port != 50123 || *a.ctx != 65536 || a.path != "/m/a.gguf" || a.host != "127.0.0.1" {
+		t.Errorf("a: %+v", a)
+	}
+	if b := ms[1]; b.status != "loading" || b.port != 50124 || *b.ctx != 8192 || b.path != `C:\m\b.gguf` {
+		t.Errorf("b: %+v", b)
+	}
+	if c := ms[2]; c.port != 0 || c.ctx != nil || ms[3].status != "" {
+		t.Errorf("c, d: %+v %+v", c, ms[3])
+	}
+	if _, ok := parseRouterModels([]byte(`{"error":"x"}`)); ok {
+		t.Error("an error taken for a list")
+	}
+
+	for _, tc := range []struct {
+		host string
+		port int
+		want string
+	}{
+		{"127.0.0.1", 50123, "http://127.0.0.1:50123"},
+		{"", 50123, "http://127.0.0.1:50123"},
+		{"0.0.0.0", 50123, "http://127.0.0.1:50123"},
+		{"localhost", 50123, "http://127.0.0.1:50123"},
+		{"192.168.1.20", 50123, ""}, // it listens elsewhere
+		{"127.0.0.1", 0, ""},
+		{"127.0.0.1", 52846, ""}, // the router's own port
+	} {
+		if got := childURL("http://127.0.0.1:52846", routerModel{host: tc.host, port: tc.port}); got != tc.want {
+			t.Errorf("%s:%d: %q, want %q", tc.host, tc.port, got, tc.want)
+		}
+	}
+	if got := childURL("http://192.0.2.7:52846", routerModel{port: 50123}); got != "" {
+		t.Errorf("a router on another machine: %q", got)
+	}
+}
+
+func TestReadHermesBase(t *testing.T) {
+	dir := t.TempDir()
+	write := func(body string) string {
+		p := filepath.Join(dir, "server.json")
+		os.WriteFile(p, []byte(body), 0o600)
+		return p
+	}
+	if base, _, err := readHermesBase(write(`{"base_url":"http://127.0.0.1:52846/v1","api_key":"` + fakeKey + `"}`)); err != nil || base != "http://127.0.0.1:52846" {
+		t.Errorf("%q %v", base, err)
+	}
+	if base, _, err := readHermesBase(write(`{"base_url":"http://[::1]:52846/v1"}`)); err != nil || base != "http://[::1]:52846" {
+		t.Errorf("%q %v", base, err)
+	}
+	for _, body := range []string{
+		`{"base_url":"http://192.0.2.7:52846/v1"}`,
+		`{"base_url":"http://user:` + fakeKey + `@127.0.0.1:52846/v1"}`,
+		`{"base_url":"127.0.0.1:52846"}`,
+		`{"api_key":"` + fakeKey + `"}`,
+		`not json ` + fakeKey,
+	} {
+		if _, _, err := readHermesBase(write(body)); err == nil || strings.Contains(err.Error(), fakeKey) || strings.Contains(err.Error(), "192.0.2.7") {
+			t.Errorf("%s: %v", body, err)
+		}
+	}
+	if _, _, err := readHermesBase(filepath.Join(dir, "missing.json")); !os.IsNotExist(err) {
+		t.Errorf("missing: %v", err)
+	}
+}
+
+// The key is read only when a server asks for it, and taken out of errors.
+func TestKeyFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "server.json")
+	os.WriteFile(p, []byte(`{"base_url":"http://127.0.0.1:1/v1","api_key":"`+fakeKey+`"}`), 0o600)
+	k := &keyFile{path: p}
+	if k.current() != "" {
+		t.Error("read before a 401")
+	}
+	if k.reload() != fakeKey || k.current() != fakeKey {
+		t.Error("not read on reload")
+	}
+	if s := k.scrub("dial: Bearer " + fakeKey + " refused"); strings.Contains(s, fakeKey) {
+		t.Errorf("scrub: %q", s)
+	}
+	os.WriteFile(p, []byte(`{"api_key":"`+fakeKey+`-2"}`), 0o600)
+	later := time.Now().Add(time.Minute)
+	os.Chtimes(p, later, later)
+	if k.reload() != fakeKey+"-2" {
+		t.Error("a changed file wasn't read again")
+	}
+}

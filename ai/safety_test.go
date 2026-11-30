@@ -2,7 +2,9 @@ package ai
 
 import (
 	"context"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,9 +14,12 @@ import (
 // Olivia is working with and throws away its prompt cache. These fakes of
 // swap.py count every request swap.py would have answered by loading a
 // model (any path it doesn't handle itself, any method but GET), and Ollama
-// counts anything but its read-only paths. Discovery, every read and the
-// sampler run through every state a front can be in, with servers on the
-// wrong ports, and none of that may happen once.
+// counts anything but its read-only paths. Hermes's llama.cpp router counts
+// any request that names a model, or asks anything but /health, /models and
+// /v1/models, as a load; the Mac's router counts any request but GET
+// /router/state as a model call. Discovery, every read and the sampler run
+// through every state each can be in, with servers on the wrong ports, and
+// none of that may happen once.
 
 type frontStep struct {
 	state string
@@ -63,6 +68,48 @@ func applyStep(f *fakeSwap, s frontStep) {
 	})
 }
 
+// hermesStep puts Hermes's router and its model's server in one of their states.
+func hermesStep(h *fakeHermes, child *fakeChild, i int) {
+	state := []string{"unloaded", "loading", "loaded", "loaded", "loaded", "loaded"}[i%6]
+	h.set(func(f *fakeHermes) { f.state, f.down = state, i%13 == 12 })
+	switch i % 6 {
+	case 3:
+		child.setSlot(i, 4096, 0, 0, true)
+	case 4:
+		child.setSlot(i-1, 8192, 0, 30, true)
+	default:
+		child.setSlot(i, 8192, 0, 30, false)
+	}
+}
+
+// routerStep gives the Mac's router calls running and finished on every
+// host: Ollama, the Mac's front, Hermes's llama.cpp and rgb.
+func routerStep(r *fakeRouter, i int) {
+	r.set(func(f *fakeRouter) {
+		f.down = i%11 == 10
+		host := []string{"mac", "mac-mlx", "mac-llama", "rgb"}[i%4]
+		f.live = nil
+		if i%3 != 2 {
+			call := f.call(i+1, host, "m", 2*time.Second)
+			if i%3 == 1 {
+				call["first"] = call["start"].(int64) + 900
+			}
+			f.live = []map[string]any{call}
+		} else {
+			call := f.call(i+1, host, "m", 3*time.Second)
+			call["first"], call["end"], call["status"] = call["start"].(int64)+900, call["start"].(int64)+2500, 200
+			call["usage"] = map[string]any{"prompt": 9000, "cached": 6000, "output": 120, "promptMs": 700, "decodeMs": 1500}
+			if i%5 == 0 {
+				call["fallback"] = "rgb"
+			}
+			f.recent = append(f.recent, call)
+			if len(f.recent) > 200 {
+				f.recent = f.recent[1:]
+			}
+		}
+	})
+}
+
 func TestNothingEverLoadsAModel(t *testing.T) {
 	clk := newClock()
 	rgb, mac := newFakeSwap(t, clk), newFakeSwap(t, clk)
@@ -75,16 +122,35 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 
 	var mu sync.Mutex
 	live := 0
-	onLive := func(LiveUpdate) { mu.Lock(); live++; mu.Unlock() }
+	var liveSeen []LiveUpdate
+	onLive := func(u LiveUpdate) { mu.Lock(); live++; liveSeen = append(liveSeen, u); mu.Unlock() }
+	// Hermes's router and the server it starts for its model; later it starts
+	// again on another port, with another key.
+	hermesFile := filepath.Join(t.TempDir(), "server.json")
+	hermes := newFakeHermes(t, hermesFile, fakeKey)
+	hermes2 := newFakeHermes(t, hermesFile, fakeKey+"-2")
+	child := newFakeChild(t)
+	for _, h := range []*fakeHermes{hermes, hermes2} {
+		h.set(func(f *fakeHermes) { f.child = child.srv.URL })
+	}
+	hermes.writeFile(t, clk.Now())
+	_, ollamaPort, _ := strings.Cut(strings.TrimPrefix(ollama.srv.URL, "http://"), ":")
+	_, macPort, _ := strings.Cut(strings.TrimPrefix(mac.srv.URL, "http://"), ":")
+	router := newFakeRouter(t, clk, map[string]string{"mac": "http://localhost:" + ollamaPort, "rgb": "http://rgb.example.ts.net:11435",
+		"mac-llama": hermes.srv.URL, "mac-mlx": "http://127.0.0.1:" + macPort})
+	routerAtSwap := newFakeRouter(t, clk, nil) // the router where swap.py is expected: asked only /v1/models
 	c, _ := testCollector(t, clk,
 		[]EngineConfig{{Name: "hermes", Kind: KindLlama, URL: swapAsLlama.srv.URL}, {Name: "mine", Kind: KindOllama, URL: swapAsOllama.srv.URL}},
 		[]EngineConfig{
 			{Name: "ollama", Kind: KindOllama, URL: swapAtOllama.srv.URL},
 			{Name: "ollama", Kind: KindOllama, URL: ollama.srv.URL},
 			{Name: "front", Kind: KindSwap, URL: ollamaAtFront.srv.URL},
+			{Name: "front", Kind: KindSwap, URL: routerAtSwap.srv.URL},
 			{Name: "front", Kind: KindSwap, URL: rgb.srv.URL},
 			{Name: "front", Kind: KindSwap, URL: mac.srv.URL},
+			{Name: "router", Kind: KindRouter, URL: router.srv.URL},
 		})
+	c.hermes = &hermesCand{path: hermesFile}
 
 	steps := frontSteps()
 	for i := 0; i < 50; i++ {
@@ -96,6 +162,17 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 		ollama.mu.Lock()
 		ollama.loaded = i%3 == 0
 		ollama.mu.Unlock()
+		for _, h := range []*fakeHermes{hermes, hermes2} {
+			hermesStep(h, child, i)
+		}
+		routerStep(router, i)
+		switch i {
+		case 17: // a new key
+			hermes.set(func(f *fakeHermes) { f.key = fakeKey + "-1" })
+			hermes.writeFile(t, clk.Now())
+		case 30: // started again elsewhere
+			hermes2.writeFile(t, clk.Now())
+		}
 		c.pass(context.Background(), onLive)
 		for range 3 { // the sampler's fast reads between the slower ones
 			clk.add(time.Second)
@@ -104,7 +181,7 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 			}
 		}
 		clk.add([]time.Duration{time.Second, 6 * time.Second, 61 * time.Second}[i%3])
-		if s := c.Snapshot(); s == nil || len(s.Engines) < 4 {
+		if s := c.Snapshot(); s == nil || len(s.Engines) < 5 || s.Router == nil {
 			t.Fatalf("cycle %d: %+v", i, s)
 		}
 	}
@@ -117,8 +194,10 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 		{Name: "ollama", Kind: KindOllama, URL: swapAtOllama.srv.URL},
 		{Name: "front", Kind: KindSwap, URL: rgb.srv.URL},
 		{Name: "front", Kind: KindSwap, URL: mac.srv.URL},
+		{Name: "router", Kind: KindRouter, URL: router.srv.URL},
 	})
-	r.now, r.idle, r.poll, r.reprobe = time.Now, 20*time.Millisecond, 5*time.Millisecond, 50*time.Millisecond
+	r.hermes = &hermesCand{path: hermesFile}
+	r.now, r.idle, r.poll, r.reprobe, r.routerIdle = time.Now, 20*time.Millisecond, 5*time.Millisecond, 50*time.Millisecond, 20*time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { r.Run(ctx, onLive); close(done) }()
@@ -126,6 +205,8 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 		applyStep(rgb, steps[i%len(steps)])
 		applyStep(mac, steps[(i+5)%len(steps)])
 		applyStep(swapAtOllama, steps[(i+2)%len(steps)])
+		hermesStep(hermes2, child, i)
+		routerStep(router, i+50)
 		time.Sleep(15 * time.Millisecond)
 	}
 	cancel()
@@ -144,6 +225,22 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 			t.Errorf("a server that isn't what was expected was asked %v", dedupe(got))
 		}
 	}
+	for name, h := range map[string]*fakeHermes{"Hermes's router": hermes, "Hermes's router, started again": hermes2} {
+		if loads := h.violations(); len(loads) > 0 {
+			t.Errorf("%s: %d requests that could load a model %v", name, len(loads), dedupe(loads))
+		}
+	}
+	if bad := child.violations(); len(bad) > 0 {
+		t.Errorf("the loaded model's server: %v", dedupe(bad))
+	}
+	if calls := router.violations(); len(calls) > 0 {
+		t.Errorf("the router: %d model calls %v", len(calls), dedupe(calls))
+	}
+	routerAtSwap.mu.Lock()
+	if slices.ContainsFunc(routerAtSwap.paths, func(p string) bool { return p != "/v1/models" }) {
+		t.Errorf("the router on a front's port was asked %v", dedupe(routerAtSwap.paths))
+	}
+	routerAtSwap.mu.Unlock()
 	for name, f := range map[string]*fakeOllama{"ollama": ollama, "ollama at a front's port": ollamaAtFront} {
 		if bad := f.violations(); len(bad) > 0 {
 			t.Errorf("%s: %d requests off its list %v", name, len(bad), dedupe(bad))
@@ -155,11 +252,32 @@ func TestNothingEverLoadsAModel(t *testing.T) {
 	}
 	ollamaAtFront.mu.Unlock()
 
-	// Not vacuous: the real fronts were read through every backend.
+	// Not vacuous: the real fronts were read through every backend, Hermes's
+	// model's server and both of Hermes's routers were read, and the router's
+	// calls made Ollama busy.
 	for _, p := range []string{"/swap", "/stats", "/health", "/props", "/slots", "/metrics", "/v1/models"} {
 		if !slices.Contains(rgb.seen(), p) {
 			t.Errorf("rgb was never asked %s: %v", p, dedupe(rgb.seen()))
 		}
+	}
+	child.mu.Lock()
+	if got := dedupe(child.paths); !slices.Equal(got, []string{"/metrics", "/props", "/slots"}) {
+		t.Errorf("the loaded model's server was asked %v", got)
+	}
+	child.mu.Unlock()
+	for _, h := range []*fakeHermes{hermes, hermes2} {
+		if got := h.requests(); !slices.Contains(got, "GET /models +key") {
+			t.Errorf("Hermes's router was never read with its key: %v", dedupe(got))
+		}
+	}
+	busyOllama := false
+	mu.Lock()
+	for _, u := range liveSeen {
+		busyOllama = busyOllama || (u.Engine == "ollama" && u.Live.Phase == PhaseDecode)
+	}
+	mu.Unlock()
+	if !busyOllama {
+		t.Error("the router's calls never showed Ollama writing")
 	}
 	ollama.mu.Lock()
 	n := len(ollama.paths)
