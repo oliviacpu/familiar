@@ -868,3 +868,44 @@ func TestAITopics(t *testing.T) {
 		t.Error("a wildcard topic was taken")
 	}
 }
+
+// familiar/<id>/ai/sessions goes with each reading that has the
+// conversations, retained at QoS 1; their sensors are described once.
+func TestAISessionsTopic(t *testing.T) {
+	const topic = "familiar/spellbook/ai/sessions"
+	b := newFakeBroker(t, "spellbook", fakePassword)
+	m := testMQTT(t, b, fakePassword)
+	a := &agent{cfg: withDefaults(Config{Name: "spellbook"}), transport: m, types: map[string]string{}, aiEvery: time.Hour}
+	for i, st := range []string{"busy", "idle", "busy"} {
+		r := testReading()
+		r.AISessions = aiSessions(st)
+		if _, err := a.report(context.Background(), r); err != nil {
+			t.Fatal(err)
+		}
+		ms := b.messages(topic)
+		if len(ms) != i+1 || !ms[i].Retained || ms[i].QoS != 1 {
+			t.Fatalf("sessions %d: %+v", i, ms)
+		}
+		var s ai.Sessions
+		if err := json.Unmarshal([]byte(ms[i].Payload), &s); err != nil || s.V != 1 || len(s.Harnesses) != 3 || len(s.Sessions) != 1 {
+			t.Errorf("payload: %v %+v", err, s)
+		}
+		state := lastJSON(t, b, stateTopic)
+		if st == "idle" && (state["ai_harness_hermes_sessions"] != 0.0 || state["ai_harness_hermes_context_used"] != nil) {
+			t.Errorf("idle state: %v %v", state["ai_harness_hermes_sessions"], state["ai_harness_hermes_context_used"])
+		}
+		if st == "busy" && state["ai_harness_hermes_context_fill"] != 58.5 {
+			t.Errorf("busy state: %v", state["ai_harness_hermes_context_fill"])
+		}
+	}
+	if n := len(b.messages(discoveryTopic)); n != 1 {
+		t.Errorf("%d discovery messages, want 1", n)
+	}
+	if c := lastJSON(t, b, discoveryTopic)["components"].(map[string]any)["ai_harness_claude_local_sessions"].(map[string]any); c["default_entity_id"] != "sensor.macbook_claude_local_sessions" {
+		t.Errorf("claude-local sessions: %v", c)
+	}
+	r := testReading()
+	if _, err := a.report(context.Background(), r); err != nil || len(b.messages(topic)) != 3 {
+		t.Errorf("sent without conversations: %v", err)
+	}
+}

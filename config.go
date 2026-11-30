@@ -50,7 +50,8 @@ type Config struct {
 
 	// Local model servers (package ai). AI: report them, on unless false.
 	// AIProbe: also look on the known loopback ports (Ollama, the fronts), on
-	// unless false. AIEngines: servers to read besides those.
+	// unless false. AIEngines: servers to read besides those. AISessions: the
+	// agent harnesses' conversations, on a Mac unless false.
 	AI             *bool             `json:"ai,omitempty"`
 	AIProbe        *bool             `json:"ai_probe,omitempty"`
 	AIEngines      []ai.EngineConfig `json:"ai_engines,omitempty"`
@@ -65,8 +66,18 @@ func (c Config) autoUpdate() bool { return c.AutoUpdate == nil || *c.AutoUpdate 
 func (c Config) aiOn() bool       { return c.AI == nil || *c.AI }
 func (c Config) aiProbe() bool    { return c.AIProbe == nil || *c.AIProbe }
 
+// aiSessions is whether the harnesses' conversations are read: on the Mac,
+// where they run, unless set to false.
+func (c Config) aiSessions() bool {
+	if c.AISessions != nil {
+		return *c.AISessions
+	}
+	return runtime.GOOS == "darwin"
+}
+
 func (c Config) aiConfig() ai.Config {
-	return ai.Config{Engines: c.AIEngines, Probe: c.aiProbe(), Poll: time.Duration(c.AIPollSeconds) * time.Second, Logf: log.Printf}
+	return ai.Config{Engines: c.AIEngines, Probe: c.aiProbe(), Poll: time.Duration(c.AIPollSeconds) * time.Second,
+		Sessions: c.aiSessions(), Logf: log.Printf}
 }
 
 // secret is a password. Printing it (or a Config holding it, with %v or %+v)

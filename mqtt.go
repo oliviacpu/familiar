@@ -9,6 +9,7 @@ package main
 //	homeassistant/device/<device_id>/config   the device and one component per sensor
 //	familiar/<device_id>/ai               the model servers' snapshot (package ai)
 //	familiar/<device_id>/ai/live          what they're doing, each second while busy
+//	familiar/<device_id>/ai/sessions      the agent harnesses' conversations (the Mac)
 //
 // All but ai/live are retained, so Home Assistant (and ai-dash) have them as
 // soon as they subscribe.
