@@ -105,3 +105,39 @@ func contains(s, sub string) bool {
 	}
 	return false
 }
+
+// The companion's AI line, from the snapshot the reporter publishes, is the
+// reporter's own; ai_ sensors in the state never read as drives.
+func TestCompanionAILine(t *testing.T) {
+	b := newFakeBroker(t, "spellbook", fakePassword)
+	m := testMQTT(t, b, fakePassword)
+	a := &agent{cfg: withDefaults(Config{Name: "spellbook"}), transport: m, types: map[string]string{}, aiEvery: time.Second}
+	r := testReading()
+	r.AI = aiSnap("decode")
+	if _, err := a.report(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	c := &companion{name: "spellbook", stale: 90 * time.Second}
+	snaps := b.messages("familiar/spellbook/ai")
+	state := b.messages(stateTopic)
+	if len(snaps) != 1 || len(state) != 1 {
+		t.Fatalf("%d snapshots, %d states", len(snaps), len(state))
+	}
+	c.onState([]byte(state[0].Payload), now)
+	c.onAI([]byte(snaps[0].Payload), now)
+	got := c.menu(now, "C")
+	if want := a.menu().AI; got.AI != want || got.AI != "AI: Qwen3.6 decode 42 tok/s · 40% of 131K" {
+		t.Errorf("companion %q, reporter %q", got.AI, want)
+	}
+	if len(c.r.Disks) != 1 || c.r.Disks[0].ID != "disk_d" {
+		t.Errorf("disks from a state with ai_ sensors: %+v", c.r.Disks)
+	}
+	if m := c.menu(now.Add(2*time.Minute), "C"); m.AI != "" {
+		t.Errorf("an old snapshot still shown: %q", m.AI)
+	}
+	c.onAI([]byte("not json"), now)
+	if m := c.menu(now, "C"); m.AI != got.AI {
+		t.Errorf("a bad snapshot replaced the good one: %q", m.AI)
+	}
+}

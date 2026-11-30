@@ -295,10 +295,10 @@ func defaultDisk(goos string) string {
 	}
 }
 
+// validate checks what reporting needs. The model-server settings aren't
+// checked here: a wrong one turns off only what it names (aiSetup), and
+// everything else still reports.
 func (c Config) validate() error {
-	if err := c.validateAI(); err != nil {
-		return err
-	}
 	if c.MQTTURL != "" {
 		if err := checkMQTTURL(c.MQTTURL); err != nil {
 			return err
@@ -323,16 +323,38 @@ func (c Config) validateAI() error {
 	if err := ai.CheckEngines(c.AIEngines); err != nil {
 		return err
 	}
-	if c.AIDashboardURL != "" {
-		u, err := url.Parse(c.AIDashboardURL)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-			return errors.New("ai_dashboard_url should look like http://monochrome:7788")
-		}
-		if u.User != nil {
-			return errors.New("ai_dashboard_url must not hold a user or password")
-		}
+	return checkDashboard(c.AIDashboardURL)
+}
+
+func checkDashboard(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return errors.New("ai_dashboard_url should look like http://monochrome:7788")
+	}
+	if u.User != nil {
+		return errors.New("ai_dashboard_url must not hold a user or password")
 	}
 	return nil
+}
+
+// aiSetup is the collector's settings, and what's wrong with them to log.
+// A wrong engine never stops familiar: the collector leaves out each one
+// that fails ai.CheckEngines (and a second of the same name or address), and
+// reads the rest and the usual ports.
+func (c Config) aiSetup() (ai.Config, error) {
+	return c.aiConfig(), c.validateAI()
+}
+
+// aiDashboard is where the menu's AI line goes, or "" when it's unset or
+// not an address.
+func (c Config) aiDashboard() string {
+	if checkDashboard(c.AIDashboardURL) != nil {
+		return ""
+	}
+	return c.AIDashboardURL
 }
 
 // topicID is what Home Assistant allows in a discovery topic's ID.

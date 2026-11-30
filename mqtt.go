@@ -7,8 +7,11 @@ package main
 //	familiar/<device_id>/availability     online, or offline (the Last Will)
 //	familiar/<device_id>/state            every sensor's state, and attrs.<sensor>
 //	homeassistant/device/<device_id>/config   the device and one component per sensor
+//	familiar/<device_id>/ai               the model servers' snapshot (package ai)
+//	familiar/<device_id>/ai/live          what they're doing, each second while busy
 //
-// All three are retained, so Home Assistant has them as soon as it subscribes.
+// All but ai/live are retained, so Home Assistant (and ai-dash) have them as
+// soon as they subscribe.
 
 import (
 	"bytes"
@@ -219,6 +222,34 @@ func (m *mqtt) publishWithin(wait time.Duration, topic string, payload []byte, r
 	tok := m.client.Publish(topic, 1, retained, payload)
 	if !tok.WaitTimeout(wait) {
 		return errors.New("the MQTT broker didn't confirm a message in time")
+	}
+	if err := tok.Error(); err != nil {
+		return errors.New(m.scrub("sending to the MQTT broker: " + err.Error()))
+	}
+	return nil
+}
+
+// topics is a transport that can publish under familiar/<device_id>/
+// besides the state: the AI snapshot and its live updates. The webhook
+// can't, and they're left out there.
+type topics interface {
+	publishTopic(sub string, payload []byte, retained bool, qos byte) error
+}
+
+// publishTopic sends one message to familiar/<device_id>/<sub>. It doesn't
+// take m.mu, which keeps the discovery and state in order, so a slow broker
+// holds up neither. At QoS 1 it waits for the broker's confirmation, at QoS
+// 0 only for the message to go out.
+func (m *mqtt) publishTopic(sub string, payload []byte, retained bool, qos byte) error {
+	if sub == "" || strings.ContainsAny(sub, "+#") || strings.HasPrefix(sub, "/") || strings.HasSuffix(sub, "/") || strings.Contains(sub, "//") {
+		return fmt.Errorf("%q isn't a topic under familiar/%s/", sub, m.deviceID)
+	}
+	if m.client == nil || !m.client.IsConnectionOpen() {
+		return m.notConnected()
+	}
+	tok := m.client.Publish("familiar/"+m.deviceID+"/"+sub, min(qos, 1), retained, payload)
+	if !tok.WaitTimeout(mqttWait) {
+		return errors.New("the MQTT broker didn't take a message in time")
 	}
 	if err := tok.Error(); err != nil {
 		return errors.New(m.scrub("sending to the MQTT broker: " + err.Error()))

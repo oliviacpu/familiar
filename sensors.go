@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"log"
 	"math"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/oliviacpu/familiar/ai"
 )
 
 // activity is whether the machine is doing real work: its typical (median) CPU
@@ -108,7 +112,7 @@ func buildSensors(r Reading, act *activity, cfg Config) []Sensor {
 		}
 		out = append(out, s)
 	}
-	return out
+	return append(out, aiSensors(r.AI)...)
 }
 
 // transport carries readings to Home Assistant: the mobile_app webhook
@@ -128,9 +132,23 @@ type agent struct {
 	cfg       Config
 	collector *collector
 	transport transport
-	updates   *updater // nil when auto-update is off
+	updates   *updater      // nil when auto-update is off
+	ai        *ai.Collector // the model servers, read in the background; nil with ai off
 	busy      busyTracker
 	types     map[string]string // sensors sent before, so a missing one can be cleared
+	refresh   func()            // redraws the menu, where there is one; set before the loop starts
+
+	// The AI topics (MQTT only): when familiar/<id>/ai last went out, at most
+	// every aiEvery, with a timer for one held back; and the live topic's
+	// last message and whether it said busy.
+	aiMu      sync.Mutex
+	aiEvery   time.Duration
+	aiSentAt  time.Time
+	aiTimer   *time.Timer
+	aiErr     string
+	aiStopped bool
+	liveAt    time.Time
+	liveBusy  bool
 
 	// The last reading and how sending it went, for the menu. mu guards them:
 	// the menu first reads them while the loop is already reporting.
@@ -144,7 +162,14 @@ type agent struct {
 // newAgent reports through MQTT when there's a broker set, and otherwise
 // through the mobile_app webhook.
 func newAgent(cfg Config) *agent {
-	a := &agent{cfg: cfg, collector: newCollector(cfg), types: map[string]string{}}
+	a := &agent{cfg: cfg, collector: newCollector(cfg), types: map[string]string{}, aiEvery: 5 * time.Second}
+	if cfg.aiOn() {
+		ac, err := cfg.aiSetup()
+		if err != nil {
+			log.Printf("model servers: %v; reading the others and the usual ports", err)
+		}
+		a.ai = ai.New(ac)
+	}
 	if cfg.MQTTURL != "" {
 		m := newMQTT(cfg)
 		m.connect()
@@ -159,7 +184,9 @@ func newAgent(cfg Config) *agent {
 }
 
 // tick takes a reading and sends it. With prime > 0 it first takes a starting
-// reading and waits, for when nothing has been read yet (setup).
+// reading and waits, for when nothing has been read yet (setup). The model
+// servers are read in the background (ai.Collector.Run); the tick only
+// copies what was last read.
 func (a *agent) tick(ctx context.Context, prime time.Duration) (int, error) {
 	if prime > 0 {
 		a.collector.Read(ctx)
@@ -169,7 +196,11 @@ func (a *agent) tick(ctx context.Context, prime time.Duration) (int, error) {
 			return 0, ctx.Err()
 		}
 	}
-	return a.report(ctx, a.collector.Read(ctx))
+	r := a.collector.Read(ctx)
+	if a.ai != nil {
+		r.AI = a.ai.Snapshot()
+	}
+	return a.report(ctx, r)
 }
 
 // report sends a reading, and keeps it and how sending went for the menu.
@@ -194,14 +225,117 @@ func (a *agent) report(ctx context.Context, r Reading) (int, error) {
 		a.sentAt = time.Now()
 	}
 	a.mu.Unlock()
+	if r.AI != nil && err == nil {
+		a.publishAI()
+	}
 	return len(out), err
 }
 
 func (a *agent) menu() menuText {
 	unit := tempUnit()
+	snap := a.aiSnapshot()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return buildMenu(a.cfg.Name, a.last, a.lastAct, a.sentAt, a.lastErr, unit)
+	r := a.last
+	r.AI = snap
+	return buildMenu(a.cfg.Name, r, a.lastAct, a.sentAt, a.lastErr, unit)
+}
+
+// aiSnapshot is what the model servers are doing now: the collector's
+// latest, else the last reading's.
+func (a *agent) aiSnapshot() *ai.Snapshot {
+	if a.ai != nil {
+		if s := a.ai.Snapshot(); s != nil {
+			return s
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.last.AI
+}
+
+// publishAI sends the model servers' snapshot to familiar/<id>/ai
+// (retained, QoS 1), at most every aiEvery: one asked for sooner goes when
+// that's up. Only the MQTT transport has topics.
+func (a *agent) publishAI() {
+	t, ok := a.transport.(topics)
+	if !ok {
+		return
+	}
+	a.aiMu.Lock()
+	if a.aiStopped {
+		a.aiMu.Unlock()
+		return
+	}
+	if wait := a.aiEvery - time.Since(a.aiSentAt); !a.aiSentAt.IsZero() && wait > 0 {
+		if a.aiTimer == nil {
+			a.aiTimer = time.AfterFunc(wait, func() {
+				a.aiMu.Lock()
+				a.aiTimer = nil
+				a.aiMu.Unlock()
+				a.publishAI()
+			})
+		}
+		a.aiMu.Unlock()
+		return
+	}
+	s := a.aiSnapshot()
+	if s == nil {
+		a.aiMu.Unlock()
+		return
+	}
+	a.aiSentAt = time.Now()
+	a.aiMu.Unlock()
+	payload, _ := json.Marshal(s)
+	err := t.publishTopic("ai", payload, true, 1)
+	a.aiMu.Lock()
+	defer a.aiMu.Unlock()
+	if err != nil && err.Error() != a.aiErr {
+		log.Printf("sending the model servers' snapshot: %v", err)
+	}
+	a.aiErr = ""
+	if err != nil {
+		a.aiErr = err.Error()
+	}
+}
+
+// stopAI drops a snapshot held back for the topic, when reporting stops.
+func (a *agent) stopAI() {
+	a.aiMu.Lock()
+	defer a.aiMu.Unlock()
+	if a.aiTimer != nil {
+		a.aiTimer.Stop()
+		a.aiTimer = nil
+	}
+	a.aiStopped = true // and anything asked for after
+}
+
+// publishLive hears each sample while an engine is busy (ai.Collector.Run).
+// It sends familiar/<id>/ai/live (QoS 0, not retained) at most once a
+// second while any engine is busy, and once more when none is; and when a
+// request ends, the snapshot. It never waits for the broker: it's called
+// from the collector's reads.
+func (a *agent) publishLive(u ai.LiveUpdate) {
+	if u.Ended != nil {
+		go a.publishAI()
+	}
+	msg, busy := liveMessage(a.aiSnapshot(), &u)
+	a.aiMu.Lock()
+	send := (busy && time.Since(a.liveAt) >= 900*time.Millisecond) || (!busy && a.liveBusy)
+	if send {
+		a.liveAt, a.liveBusy = time.Now(), busy
+	}
+	a.aiMu.Unlock()
+	if !send {
+		return
+	}
+	if t, ok := a.transport.(topics); ok {
+		payload, _ := json.Marshal(msg)
+		go func() { _ = t.publishTopic("ai/live", payload, false, 0) }()
+	}
+	if a.refresh != nil {
+		a.refresh()
+	}
 }
 
 func median(xs []float64) float64 {

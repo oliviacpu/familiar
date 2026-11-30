@@ -20,24 +20,30 @@ import (
 
 	"fyne.io/systray"
 	paho "github.com/eclipse/paho.mqtt.golang"
+
+	"github.com/oliviacpu/familiar/ai"
 )
 
 // The tray companion: "familiar tray" shows the usual menu for a copy of
 // familiar that runs where there is no tray, such as a Windows boot task in
 // session 0, before anyone signs in. It reads what that copy publishes over
-// MQTT (the retained state and availability) and sends nothing, so the two
-// never collide: its own client ID, its own log, no updates, no reporting.
+// MQTT (the retained state, availability and model servers' snapshot) and
+// sends nothing, so the two never collide: its own client ID, its own log,
+// no updates, no reporting.
 
 // companion holds the latest reading the reporter published.
 type companion struct {
 	name, password string
 	stale          time.Duration // no reading for this long reads as "not reporting"
+	dashboard      string        // where the AI line goes
 
 	mu       sync.Mutex
 	r        Reading
 	act      activity
 	drives   string // Drive problem's status, when it's on
 	received time.Time
+	ai       *ai.Snapshot // the model servers, from familiar/<id>/ai
+	aiAt     time.Time
 	online   string // the reporter's availability: "online", "offline" or "" (not heard yet)
 	connErr  error
 }
@@ -57,7 +63,7 @@ func cmdTray() error {
 	setupCompanionLogging()
 	log.Printf("familiar %s tray companion, reading %s from %s", version, cfg.DeviceID, cfg.MQTTURL)
 
-	c := &companion{name: cfg.Name, password: string(cfg.MQTTPassword), stale: 3 * cfg.interval()}
+	c := &companion{name: cfg.Name, password: string(cfg.MQTTPassword), stale: 3 * cfg.interval(), dashboard: cfg.aiDashboard()}
 	if c.name == "" {
 		c.name = cfg.DeviceID
 	}
@@ -80,6 +86,7 @@ func (c *companion) options(cfg Config) *paho.ClientOptions {
 	_, _ = rand.Read(suffix)
 	state := "familiar/" + cfg.DeviceID + "/state"
 	avail := "familiar/" + cfg.DeviceID + "/availability"
+	aiTopic := "familiar/" + cfg.DeviceID + "/ai"
 	return paho.NewClientOptions().
 		AddBroker(cfg.MQTTURL).
 		SetClientID("familiar-" + cfg.DeviceID + "-tray-" + hex.EncodeToString(suffix)).
@@ -97,8 +104,9 @@ func (c *companion) options(cfg Config) *paho.ClientOptions {
 			c.setErr(nil)
 			log.Printf("connected; following %s", state)
 			subs := map[string]paho.MessageHandler{
-				state: func(_ paho.Client, m paho.Message) { c.onState(m.Payload(), time.Now()) },
-				avail: func(_ paho.Client, m paho.Message) { c.onAvailability(string(m.Payload())) },
+				state:   func(_ paho.Client, m paho.Message) { c.onState(m.Payload(), time.Now()) },
+				avail:   func(_ paho.Client, m paho.Message) { c.onAvailability(string(m.Payload())) },
+				aiTopic: func(_ paho.Client, m paho.Message) { c.onAI(m.Payload(), time.Now()) },
 			}
 			for topic, handle := range subs {
 				tok := cl.Subscribe(topic, 1, handle)
@@ -147,6 +155,18 @@ func (c *companion) onState(payload []byte, at time.Time) {
 	}
 }
 
+// onAI takes the model servers' snapshot the reporter publishes.
+func (c *companion) onAI(payload []byte, at time.Time) {
+	var s ai.Snapshot
+	if err := json.Unmarshal(payload, &s); err != nil {
+		log.Printf("unreadable model servers' snapshot: %v", err)
+		return
+	}
+	c.mu.Lock()
+	c.ai, c.aiAt = &s, at
+	c.mu.Unlock()
+}
+
 func (c *companion) onAvailability(s string) {
 	c.mu.Lock()
 	c.online = strings.TrimSpace(s)
@@ -164,7 +184,11 @@ func (c *companion) menu(now time.Time, unit string) menuText {
 		}
 		return m
 	}
-	m := buildMenu(c.name, c.r, c.act, c.received, nil, unit)
+	r := c.r
+	if c.stale <= 0 || now.Sub(c.aiAt) <= c.stale { // an old snapshot says nothing about now
+		r.AI = c.ai
+	}
+	m := buildMenu(c.name, r, c.act, c.received, nil, unit)
 	if c.drives != "" {
 		m.Drives = "Drive problem: " + c.drives
 	}
@@ -187,7 +211,7 @@ func (c *companion) run(ctx context.Context) error {
 		hideDockIcon()
 		systray.SetTemplateIcon(iconMenuBar, iconTray)
 		systray.SetTooltip("Familiar")
-		items := newMenuItems(ctx)
+		items := newMenuItems(ctx, c.dashboard)
 		systray.AddSeparator()
 		quit := systray.AddMenuItem("Hide this icon", "Familiar keeps reporting; the icon comes back at the next sign-in")
 		items.show(c.menu(time.Now(), tempUnit()))

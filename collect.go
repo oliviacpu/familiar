@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/oliviacpu/familiar/ai"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"
@@ -26,6 +27,7 @@ type Reading struct {
 	Boot              time.Time
 	Battery           *float64
 	Charging          *bool
+	AI                *ai.Snapshot // the model servers, as the background collector last saw them
 }
 
 type collector struct {

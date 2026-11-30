@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -262,7 +263,10 @@ func TestAIConfig(t *testing.T) {
 	} {
 		c := Config{MQTTURL: "tcp://h:1883", DeviceID: "spellbook"}
 		applyEnv(&c, func(k string) string { return map[string]string{"FAMILIAR_AI_ENGINES": bad}[k] })
-		err := c.validate()
+		if err := c.validate(); err != nil {
+			t.Errorf("%s stopped familiar: %v", bad, err)
+		}
+		_, err := c.aiSetup()
 		if err == nil || strings.Contains(err.Error(), pw) {
 			t.Errorf("%s: %v", bad, err)
 		}
@@ -274,6 +278,50 @@ func TestAIConfig(t *testing.T) {
 	}
 	if err := (Config{AIEngines: []ai.EngineConfig{{Name: "x", Kind: "llama", URL: "http://127.0.0.1:8080", Context: -1}}}).validateAI(); err == nil {
 		t.Error("a negative context was taken")
+	}
+	if d := (Config{AIDashboardURL: "ftp://monochrome"}).aiDashboard(); d != "" {
+		t.Errorf("a bad dashboard address is opened: %q", d)
+	}
+}
+
+// A wrong ai_engines entry turns off only that engine: familiar still
+// starts and reports everything else, and reads the engines that are right.
+func TestBadAIEnginesDontStopFamiliar(t *testing.T) {
+	const pw = "fake-pw-not-real"
+	off := false
+	cfg := withDefaults(Config{URL: "http://127.0.0.1:1", WebhookID: "fake-hook", AIProbe: &off, AIDashboardURL: "monochrome:7788",
+		AIEngines: []ai.EngineConfig{
+			{Name: "good", Kind: "ollama", URL: "http://127.0.0.1:1"},
+			{Name: "bad", Kind: "chat", URL: "http://127.0.0.1:2"},
+			{Name: "leaky", Kind: "ollama", URL: "http://olivia:" + pw + "@127.0.0.1:3"},
+			{Name: "good", Kind: "swap", URL: "http://127.0.0.1:4"}, // the name again
+		}})
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("familiar wouldn't start: %v", err)
+	}
+	var logged strings.Builder
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	a := newAgent(cfg)
+	if a.ai == nil {
+		t.Fatal("model servers turned off")
+	}
+	if !strings.Contains(logged.String(), "model servers:") || strings.Contains(logged.String(), pw) {
+		t.Errorf("logged %q", logged.String())
+	}
+	s := a.ai.Once(context.Background())
+	var names []string
+	for _, e := range s.Engines {
+		names = append(names, e.Name)
+	}
+	if !reflect.DeepEqual(names, []string{"good"}) || s.Engines[0].Kind != "ollama" || s.Engines[0].State != ai.StateOff {
+		t.Errorf("engines read: %+v", s.Engines)
+	}
+	if out := buildSensors(Reading{CPU: 1, AI: &s}, nil, cfg); len(out) < 4 {
+		t.Errorf("sensors: %+v", out)
+	}
+	if cfg.aiDashboard() != "" {
+		t.Error("a bad dashboard address is kept")
 	}
 }
 

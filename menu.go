@@ -8,7 +8,7 @@ import (
 
 // menuText is what the menu bar or tray menu shows. An empty line is hidden.
 type menuText struct {
-	Title, Problem, Activity, CPU, Memory, Disk, Drives, GPU, Network, Battery string
+	Title, Problem, Activity, CPU, Memory, Disk, Drives, GPU, AI, Network, Battery string
 }
 
 // buildMenu describes the last reading for the menu. unit is "F" or "C".
@@ -34,6 +34,7 @@ func buildMenu(name string, r Reading, act activity, sentAt time.Time, sendErr e
 	} else if r.GPUTemp != nil {
 		m.GPU = "GPU" + tempSuffix(r.GPUTemp, unit)
 	}
+	m.AI = aiLine(r.AI) // hidden when no model server was found
 	if r.NetDown != nil && r.NetUp != nil {
 		m.Network = fmt.Sprintf("Network ↓ %s ↑ %s Mbit/s", mbit(*r.NetDown), mbit(*r.NetUp))
 	}

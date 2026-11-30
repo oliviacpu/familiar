@@ -81,7 +81,7 @@ func usage() {
   familiar setup --mqtt-url tcp://homeassistant.local:1883 --name <name> --mqtt-password-stdin
       Report through an MQTT broker instead, with the password from standard input.
       --mqtt-user (default: the device ID, from the name) and --entity-prefix are optional.
-  familiar once        Print one reading here. Sends nothing.
+  familiar once        Print one reading here, then the model servers' snapshot. Sends nothing.
   familiar ai [--watch]
                        Print what this computer's model servers are doing (--watch: every 2 s).
                        Reads only; never loads a model.
@@ -255,21 +255,26 @@ func cmdOnce() error {
 	cfg = withDefaults(cfg)
 	var snap chan ai.Snapshot
 	if cfg.aiOn() {
-		if err := cfg.validateAI(); err != nil {
-			fmt.Fprintln(os.Stderr, "familiar:", err)
-		} else {
-			snap = make(chan ai.Snapshot, 1)
-			go func() { snap <- ai.New(cfg.aiConfig()).Once(context.Background()) }()
+		ac, err := cfg.aiSetup()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "familiar: model servers:", err, "(reading the others)")
 		}
+		snap = make(chan ai.Snapshot, 1)
+		go func() { snap <- ai.New(ac).Once(context.Background()) }()
 	}
 	c := newCollector(cfg)
 	c.Read(context.Background())
 	time.Sleep(5 * time.Second)
 	r := c.Read(context.Background())
+	var s *ai.Snapshot
+	if snap != nil {
+		v := <-snap
+		s, r.AI = &v, &v
+	}
 	out, _ := json.MarshalIndent(buildSensors(r, nil, cfg), "", "  ")
 	fmt.Println(string(out))
-	if snap != nil {
-		out, _ := json.MarshalIndent(<-snap, "", "  ")
+	if s != nil {
+		out, _ := json.MarshalIndent(s, "", "  ")
 		fmt.Println(string(out)) // a second JSON document, after the sensors
 	}
 	return nil
@@ -289,14 +294,15 @@ func cmdAI(args []string) error {
 	}
 	applyEnv(&cfg, os.Getenv)
 	cfg = withDefaults(cfg)
-	if err := cfg.validateAI(); err != nil {
-		return err
-	}
 	if !cfg.aiOn() {
 		fmt.Println(`Model servers aren't read here ("ai": false).`)
 		return nil
 	}
-	c := ai.New(cfg.aiConfig())
+	ac, err := cfg.aiSetup()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "familiar:", err, "(reading the others)")
+	}
+	c := ai.New(ac)
 	show := func(s ai.Snapshot) {
 		out, _ := json.MarshalIndent(s, "", "  ")
 		fmt.Println(string(out))
@@ -422,7 +428,13 @@ func cmdRun() error {
 // after, if given, runs after each report (the menu uses it to refresh).
 func loop(ctx context.Context, a *agent, after func()) error {
 	defer a.transport.close() // MQTT: offline, before the menu's Quit ends the program
-	a.collector.Read(ctx)     // starting point for CPU and network rates
+	if a.ai != nil {
+		actx, stop := context.WithCancel(ctx)
+		defer stop()
+		go a.ai.Run(actx, a.publishLive) // the model servers, read in the background; the tick copies the snapshot
+		defer a.stopAI()
+	}
+	a.collector.Read(ctx) // starting point for CPU and network rates
 	first := time.NewTimer(5 * time.Second)
 	ticker := time.NewTicker(a.cfg.interval())
 	defer ticker.Stop()
