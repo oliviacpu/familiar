@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -114,6 +115,7 @@ func TestCompanionAILine(t *testing.T) {
 	a := &agent{cfg: withDefaults(Config{Name: "spellbook"}), transport: m, types: map[string]string{}, aiEvery: time.Second}
 	r := testReading()
 	r.AI = aiSnap("decode")
+	r.AI.At = time.Now()
 	if _, err := a.report(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
@@ -139,5 +141,27 @@ func TestCompanionAILine(t *testing.T) {
 	c.onAI([]byte("not json"), now)
 	if m := c.menu(now, "C"); m.AI != got.AI {
 		t.Errorf("a bad snapshot replaced the good one: %q", m.AI)
+	}
+}
+
+// A snapshot is as old as it says, not as old as its arrival: the retained
+// one the broker hands over on subscribing can be hours old.
+func TestCompanionLeavesOutAnOldSnapshot(t *testing.T) {
+	now := time.Now()
+	c := &companion{name: "spellbook", stale: 90 * time.Second}
+	c.onState([]byte(`{"cpu": 5, "memory": 30, "disk": 40, "activity": "Idle"}`), now)
+	old := aiSnap("decode")
+	old.At = now.Add(-10 * time.Minute)
+	payload, _ := json.Marshal(old)
+	c.onAI(payload, now)
+	if m := c.menu(now, "C"); m.AI != "" {
+		t.Errorf("a 10-minute-old snapshot shown: %q", m.AI)
+	}
+	fresh := aiSnap("decode")
+	fresh.At = now.Add(-time.Second)
+	payload, _ = json.Marshal(fresh)
+	c.onAI(payload, now)
+	if m := c.menu(now, "C"); m.AI == "" {
+		t.Error("a fresh snapshot left out")
 	}
 }

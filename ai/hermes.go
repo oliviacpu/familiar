@@ -335,6 +335,7 @@ func (c *Collector) refreshHermes(ctx context.Context, e *engine, now time.Time,
 	switch {
 	case loaded != nil:
 		v.State, v.Model = StateIdle, loaded.id
+		e.book.changeModel(now, loaded.id)
 	case loading:
 		v.State = StateLoading
 	default:
@@ -365,7 +366,7 @@ func (c *Collector) refreshHermes(ctx context.Context, e *engine, now time.Time,
 		}
 		h.propsAt = now
 	}
-	r := llamaRead{props: h.props}
+	r := llamaRead{props: h.props} // its props, with the window and weights from the router's args where it doesn't say
 	if r.props == nil {
 		r.props = &props{nCtx: loaded.ctx, modelPath: loaded.path}
 	} else if r.props.modelPath == "" || r.props.nCtx == nil {
@@ -378,15 +379,11 @@ func (c *Collector) refreshHermes(ctx context.Context, e *engine, now time.Time,
 		}
 		r.props = &p
 	}
-	if status, body, err := h.child.get(ctx, "/slots", ""); err == nil && status == 200 {
-		r.slots, r.slotsOK = parseSlots(body)
-	}
-	if status, body, err := h.child.get(ctx, "/metrics", "text/plain"); err == nil && status == 200 {
-		r.prom = parseProm(body)
-	}
-	c.applyLlama(e, v, r, loaded.id)
-	c.count(e, now, r.prom)
-	c.observe(e, now, followed(r, e.samp), loaded.id, onLive)
+	read := c.readLlama(ctx, h.child, r.props)
+	read.props = r.props
+	c.applyLlama(e, v, read, loaded.id)
+	c.count(e, read.promAt, read.prom)
+	c.observe(e, read.slotsAt, followed(read, e.samp), loaded.id, onLive)
 	return c.next(e, now, false), nil
 }
 

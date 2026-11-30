@@ -291,6 +291,16 @@ func TestAIConfig(t *testing.T) {
 	if d := (Config{AIDashboardURL: "ftp://monochrome"}).aiDashboard(); d != "" {
 		t.Errorf("a bad dashboard address is opened: %q", d)
 	}
+	// A busy server is read every 1 to 5 seconds; outside that, the nearest, with a warning.
+	for secs, want := range map[int]time.Duration{30: 5 * time.Second, -2: time.Second, 3: 3 * time.Second, 5: 5 * time.Second} {
+		c := withDefaults(Config{AIPollSeconds: secs})
+		if got := c.aiConfig().Poll; got != want {
+			t.Errorf("ai_poll_seconds %d: every %v, want %v", secs, got, want)
+		}
+		if err := c.validateAI(); (err != nil) != (secs < 1 || secs > 5) || (err != nil && !strings.Contains(err.Error(), "ai_poll_seconds")) {
+			t.Errorf("ai_poll_seconds %d: %v", secs, err)
+		}
+	}
 }
 
 // A wrong ai_engines entry turns off only that engine: familiar still

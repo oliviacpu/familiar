@@ -239,7 +239,7 @@ func TestSamplerRecord(t *testing.T) {
 	late.onEnd = func(r *Request) {
 		rows := []Request{*r}
 		front := []Request{{Source: SourceFront, Start: at(10500 * time.Millisecond), Effort: "high", Budget: ptr(16384)}}
-		withEffort(rows, front, 6500*time.Millisecond, map[int64]bool{}, true)
+		withEffort(rows, front, 6500*time.Millisecond, map[string]time.Time{}, true)
 		*r = rows[0]
 	}
 	late.observe(at(15*time.Second), lslot(4, true, 500, 0, 0), "m")
@@ -344,7 +344,8 @@ func TestCadenceAndLiveUpdates(t *testing.T) {
 		t.Errorf("11 s after: next in %v", n)
 	}
 	v := engineNamed(t, c.Snapshot(), "front")
-	if v.Last == nil || v.Last.Source != SourceSampled || !is(v.Last.Output, 60) || v.Rates == nil {
+	// Its output is what the counters counted, the same tokens its writing speed is measured over.
+	if v.Last == nil || v.Last.Source != SourceSampled || !is(v.Last.Output, 100) || v.Rates == nil {
 		t.Fatalf("last: %+v", v.Last)
 	}
 	// The counters' growth is the request's: 8000 read in 4 s and 100 written in 2 s of the engine's own time.
@@ -355,5 +356,40 @@ func TestCadenceAndLiveUpdates(t *testing.T) {
 	if *r.Prefill.Last != 2000 || *r.Decode.Last != 50 || *r.Prefill.Mean10m != 2000 || *r.Decode.Mean10m != 50 ||
 		*r.Prefill.Mean != 2000 || *r.Decode.Mean != 50 || *r.TTFT != 1 || r.Prefill.Source != SourceSampled || r.Decode.Model != "qwen3.8:27b" {
 		t.Errorf("rates: %+v", r)
+	}
+}
+
+// When onLive hears that a request ended, the snapshot already has it: what
+// goes out then (familiar/<id>/ai) shows the request that ended, not the one
+// before.
+func TestEndedRequestIsInTheSnapshotFirst(t *testing.T) {
+	clk := newClock()
+	f := newFakeSwap(t, clk)
+	f.set(func(f *fakeSwap) { f.state, f.prom = frontLlama, llamaProm })
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
+	ends := 0
+	onLive := func(u LiveUpdate) {
+		if u.Ended == nil {
+			return
+		}
+		ends++
+		v := engineNamed(t, c.Snapshot(), "front")
+		if v.Last == nil || v.Last.End == nil || !v.Last.End.Equal(*u.Ended.End) || v.Busy || v.Live.Phase != PhaseIdle {
+			t.Errorf("the snapshot when the request ended: %+v %+v", v.Last, v.Live)
+		}
+	}
+	e := c.engines[0]
+	c.pass(context.Background(), onLive)
+	for _, sl := range []map[string]any{
+		{"id_task": 1, "is_processing": true, "n_prompt_tokens_processed": 4096, "n_prompt_tokens_cache": 0, "next_token": []any{map[string]any{"n_decoded": 0}}},
+		{"id_task": 1, "is_processing": true, "n_prompt_tokens_processed": 4096, "n_prompt_tokens_cache": 0, "next_token": []any{map[string]any{"n_decoded": 30}}},
+		{"id_task": 2, "is_processing": false, "n_prompt_tokens_processed": 0, "n_prompt_tokens_cache": 0, "next_token": []any{map[string]any{"n_decoded": 0}}},
+	} {
+		f.set(func(f *fakeSwap) { f.slot = sl })
+		clk.add(time.Second)
+		c.refresh(context.Background(), e, onLive)
+	}
+	if ends != 1 {
+		t.Errorf("%d ends heard", ends)
 	}
 }

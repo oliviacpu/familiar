@@ -234,22 +234,35 @@ func (m *mqtt) publishWithin(wait time.Duration, topic string, payload []byte, r
 // besides the state: the AI snapshot and its live updates. The webhook
 // can't, and they're left out there.
 type topics interface {
-	publishTopic(sub string, payload []byte, retained bool, qos byte) error
+	publishTopic(ctx context.Context, sub string, payload []byte, retained bool, qos byte) error
 }
 
-// publishTopic sends one message to familiar/<device_id>/<sub>. It doesn't
-// take m.mu, which keeps the discovery and state in order, so a slow broker
-// holds up neither. At QoS 1 it waits for the broker's confirmation, at QoS
-// 0 only for the message to go out.
-func (m *mqtt) publishTopic(sub string, payload []byte, retained bool, qos byte) error {
+// within is how long a message may wait for the broker: mqttWait, or what's
+// left of ctx (a reading's tick) if that's sooner.
+func within(ctx context.Context) time.Duration {
+	if dl, ok := ctx.Deadline(); ok {
+		return min(mqttWait, time.Until(dl))
+	}
+	return mqttWait
+}
+
+// publishTopic sends one message to familiar/<device_id>/<sub>, waiting no
+// longer than ctx allows. It doesn't take m.mu, which keeps the discovery
+// and state in order, so a slow broker holds up neither. At QoS 1 it waits
+// for the broker's confirmation, at QoS 0 only for the message to go out.
+func (m *mqtt) publishTopic(ctx context.Context, sub string, payload []byte, retained bool, qos byte) error {
 	if sub == "" || strings.ContainsAny(sub, "+#") || strings.HasPrefix(sub, "/") || strings.HasSuffix(sub, "/") || strings.Contains(sub, "//") {
 		return fmt.Errorf("%q isn't a topic under familiar/%s/", sub, m.deviceID)
 	}
 	if m.client == nil || !m.client.IsConnectionOpen() {
 		return m.notConnected()
 	}
+	wait := within(ctx)
+	if wait <= 0 {
+		return errors.New("no time left in this reading to send it")
+	}
 	tok := m.client.Publish("familiar/"+m.deviceID+"/"+sub, min(qos, 1), retained, payload)
-	if !tok.WaitTimeout(mqttWait) {
+	if !tok.WaitTimeout(wait) {
 		return errors.New("the MQTT broker didn't take a message in time")
 	}
 	if err := tok.Error(); err != nil {
@@ -336,19 +349,13 @@ func (m *mqtt) send(ctx context.Context, sensors []Sensor) error {
 		return err
 	}
 	// Each message waits no longer than the tick has left.
-	left := func() time.Duration {
-		if dl, ok := ctx.Deadline(); ok {
-			return min(mqttWait, time.Until(dl))
-		}
-		return mqttWait
-	}
-	if err := m.publishWithin(left(), m.availTopic, []byte("online"), true); err != nil {
+	if err := m.publishWithin(within(ctx), m.availTopic, []byte("online"), true); err != nil {
 		return err
 	}
-	if err := m.publishDiscovery(false, left()); err != nil {
+	if err := m.publishDiscovery(false, within(ctx)); err != nil {
 		return err
 	}
-	return m.publishWithin(left(), m.stateTopic, payload, true)
+	return m.publishWithin(within(ctx), m.stateTopic, payload, true)
 }
 
 // mqttState is a sensor's state in the state message. Binary sensors are ON

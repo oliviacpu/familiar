@@ -3,6 +3,7 @@ package ai
 import (
 	"errors"
 	"math"
+	"strconv"
 	"time"
 )
 
@@ -17,6 +18,7 @@ const (
 	decodeWindow = 3500 * time.Millisecond
 	fastAfter    = 10 * time.Second // keep sampling fast this long after a request
 	meanWindow   = 10 * time.Minute
+	maxFailed    = 5 // reads in a row that didn't answer, after which a request running is over
 )
 
 type point struct {
@@ -33,7 +35,7 @@ func rateOf(points ...point) *float64 {
 	if !b.t.After(a.t) || b.v < a.v {
 		return nil
 	}
-	return ptr(round((b.v-a.v)/b.t.Sub(a.t).Seconds(), 1))
+	return fin(round((b.v-a.v)/b.t.Sub(a.t).Seconds(), 1))
 }
 
 var errNotPoly = errors.New("not PolyStrata metrics")
@@ -133,6 +135,8 @@ type sampler struct {
 	lastBusy  time.Time
 	pending   *counters      // counter growth read before the request it belongs to was seen
 	onEnd     func(*Request) // what the caller knows about a finished request (its effort, a start the front saw)
+	failed    int            // reads in a row that didn't answer
+	lost      bool           // a request was given up on: the next one's start isn't known
 }
 
 func newSampler(poll time.Duration, server string) *sampler {
@@ -152,11 +156,9 @@ func (s *sampler) fast(t time.Time) bool {
 func (s *sampler) observe(t time.Time, sl *slot, model string) *Request {
 	defer func() { s.prevAt, s.pending = t, nil }()
 	if sl == nil {
-		s.live.Phase, s.live.Note = PhaseUnknown, s.server+" not answering"
-		s.live.Prefill, s.live.Decode = nil, nil
-		s.sample(t)
-		return nil
+		return s.miss(t, s.server)
 	}
+	s.failed = 0
 	s.live.Note = ""
 	decoded := sl.decoded()
 	cached := num(sl.Cache)
@@ -164,7 +166,8 @@ func (s *sampler) observe(t time.Time, sl *slot, model string) *Request {
 	var ended *Request
 	if sl.Busy && (s.cur == nil || !sameTask(sl.task(), s.task)) {
 		ended = s.finish(t)
-		seen := !s.prevAt.IsZero() && t.Sub(s.prevAt) <= s.poll*3/2
+		seen := !s.prevAt.IsZero() && t.Sub(s.prevAt) <= s.poll*3/2 && !s.lost
+		s.lost = false
 		s.cur = &running{start: t, last: t, startSeen: seen, model: model, cached: cached, processed: read}
 		if s.pending != nil { // what the counters grew by since the last read went into this request
 			s.cur.grown, s.cur.counted = *s.pending, true
@@ -197,7 +200,7 @@ func (s *sampler) observe(t time.Time, sl *slot, model string) *Request {
 		end := t
 		c.prefillEnd = &end
 		if c.startSeen {
-			c.ttft = ptr(round(t.Sub(c.start).Seconds(), 3))
+			c.ttft = fin(round(t.Sub(c.start).Seconds(), 3))
 		}
 		c.prompt = ptr(c.processed)
 		s.dec = nil // the reading samples would drag the writing speed down
@@ -224,11 +227,48 @@ func (s *sampler) observe(t time.Time, sl *slot, model string) *Request {
 	return ended
 }
 
+// miss is a read at t whose slot didn't answer, from who. After maxFailed
+// in a row, the request running is given up on.
+func (s *sampler) miss(t time.Time, who string) *Request {
+	s.failed++
+	s.live.Phase, s.live.Note = PhaseUnknown, who+" not answering"
+	s.live.Prefill, s.live.Decode = nil, nil
+	var ended *Request
+	if s.failed >= maxFailed {
+		ended = s.abandon()
+	}
+	s.sample(t)
+	return ended
+}
+
+// down is a read at t of an engine that isn't answering at all: what it was
+// running shows no more, and is given up on if it stays down.
+func (s *sampler) down(t time.Time, who string) *Request {
+	ended := s.miss(t, who)
+	s.live.Current = nil
+	s.prevAt = t
+	return ended
+}
+
+// abandon ends the request running as incomplete, when Familiar can no longer
+// see it (the server stopped answering, or the front says nothing runs), and
+// goes back to the idle pace. What ran after the last sample that saw it
+// isn't known, so it ends there and its speeds don't count.
+func (s *sampler) abandon() *Request {
+	if s.cur == nil {
+		return nil
+	}
+	ended := s.end(s.cur.last, true)
+	s.live.Current = nil
+	s.lastBusy, s.lost = time.Time{}, true
+	return ended
+}
+
 // unloaded is a read while the engine holds no model: whatever ran is over,
 // and nothing is asked of the server.
 func (s *sampler) unloaded(t time.Time) *Request {
 	ended := s.finish(t)
-	s.task, s.pending = nil, nil
+	s.task, s.pending, s.failed = nil, nil, 0
 	s.live = Live{Phase: PhaseIdle, Note: "no model loaded"}
 	s.sample(t)
 	s.prevAt = t
@@ -252,10 +292,16 @@ func sameTask(a, b *int) bool { return a != nil && b != nil && *a == *b }
 // finish closes the running request at t, keeping what was read as its prompt
 // size if it ended between samples.
 func (s *sampler) finish(t time.Time) *Request {
-	c := s.cur
-	if c == nil {
+	if s.cur == nil {
 		return nil
 	}
+	return s.end(t, false)
+}
+
+// end closes the running request at t. One that's incomplete keeps its counts
+// and no speeds.
+func (s *sampler) end(t time.Time, incomplete bool) *Request {
+	c := s.cur
 	end := t
 	if c.last.After(end) {
 		end = c.last
@@ -266,6 +312,7 @@ func (s *sampler) finish(t time.Time) *Request {
 	r := c.request()
 	r.End = &end
 	r.Read = nil
+	r.key = "sampled|" + strconv.FormatInt(c.start.UnixNano(), 10)
 	if s.firstRead != nil && s.lastRead != nil && s.lastRead.t.After(s.firstRead.t) {
 		r.readTok, r.readSec = s.lastRead.v-s.firstRead.v, s.lastRead.t.Sub(s.firstRead.t).Seconds()
 	}
@@ -275,12 +322,19 @@ func (s *sampler) finish(t time.Time) *Request {
 	if c.counted { // the engine's own timing beats a sampled one
 		if c.grown.readSec > 0 {
 			r.readTok, r.readSec = c.grown.readTok, c.grown.readSec
-			r.PromptMs = ptr(round(c.grown.readSec*1000, 1))
+			r.PromptMs = fin(round(c.grown.readSec*1000, 1))
 		}
 		if c.grown.outSec > 0 {
+			// Its output is the tokens the counters timed, so it agrees with its writing speed.
 			r.outTok, r.outSec = c.grown.outTok, c.grown.outSec
-			r.DecodeMs = ptr(round(c.grown.outSec*1000, 1))
+			r.DecodeMs = fin(round(c.grown.outSec*1000, 1))
+			r.Output = ptr(int(c.grown.outTok))
 		}
+	}
+	if incomplete {
+		r.Incomplete = true
+		r.readTok, r.readSec, r.outTok, r.outSec = 0, 0, 0, 0
+		r.PromptMs, r.DecodeMs = nil, nil
 	}
 	r.rates()
 	if c.prefillEnd != nil {
@@ -304,7 +358,7 @@ func (c *running) request() Request {
 	if c.prompt != nil {
 		r.Prompt = ptr(*c.prompt)
 		if *c.prompt > 0 {
-			r.CacheHit = ptr(round(100*float64(c.cached)/float64(*c.prompt), 1))
+			r.CacheHit = fin(round(100*float64(c.cached)/float64(*c.prompt), 1))
 		}
 	}
 	return r

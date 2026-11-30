@@ -43,8 +43,8 @@ type companion struct {
 	drives   string // Drive problem's status, when it's on
 	received time.Time
 	ai       *ai.Snapshot // the model servers, from familiar/<id>/ai
-	aiAt     time.Time
-	online   string // the reporter's availability: "online", "offline" or "" (not heard yet)
+	aiAt     time.Time    // when the snapshot says it was taken
+	online   string       // the reporter's availability: "online", "offline" or "" (not heard yet)
 	connErr  error
 }
 
@@ -155,12 +155,18 @@ func (c *companion) onState(payload []byte, at time.Time) {
 	}
 }
 
-// onAI takes the model servers' snapshot the reporter publishes.
-func (c *companion) onAI(payload []byte, at time.Time) {
+// onAI takes the model servers' snapshot the reporter publishes. It's as old
+// as it says (its at), not as old as its arrival: the broker hands over the
+// retained one on subscribing, however old it is.
+func (c *companion) onAI(payload []byte, received time.Time) {
 	var s ai.Snapshot
 	if err := json.Unmarshal(payload, &s); err != nil {
 		log.Printf("unreadable model servers' snapshot: %v", err)
 		return
+	}
+	at := s.At
+	if at.IsZero() {
+		at = received
 	}
 	c.mu.Lock()
 	c.ai, c.aiAt = &s, at

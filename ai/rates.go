@@ -30,11 +30,14 @@ type window struct {
 }
 
 // rateBook keeps the last 10 minutes of measured work per source, for the
-// 10-minute means, and the last counter read, for deltas.
+// 10-minute means, and the last counter read, for deltas. The means are of
+// one model's work: another model loaded starts them again.
 type rateBook struct {
 	base    *counters
 	ring    []window
-	counted map[string]time.Time // records already in the ring
+	counted map[string]time.Time // records already in the ring, by key
+	model   string               // the model loaded now
+	since   time.Time            // when it was loaded, if Familiar saw another before it
 }
 
 // step takes a new read of the counters and returns their growth since the
@@ -56,12 +59,30 @@ func (b *rateBook) step(t time.Time, c counters) (counters, bool) {
 // forget drops the counter baseline, when the server behind changes.
 func (b *rateBook) forget() { b.base = nil }
 
-// record puts a finished request's work in the ring, once.
-func (b *rateBook) record(t time.Time, q Request) {
-	if q.End == nil || t.Sub(*q.End) > meanWindow || (q.readSec <= 0 && q.outSec <= 0) {
+// changeModel takes the model loaded now. When it's another than before, the
+// ring starts again, and a request that ended before now is never the new
+// model's.
+func (b *rateBook) changeModel(t time.Time, model string) {
+	if model == "" || model == b.model {
 		return
 	}
-	key := fmt.Sprintf("%s|%d|%d|%v|%v", q.Source, q.Start.UnixMilli(), q.End.UnixMilli(), deref0(q.Prompt), deref0(q.Output))
+	if b.model != "" {
+		b.ring, b.since = nil, t
+	}
+	b.model = model
+}
+
+// record puts a finished request's work in the ring, once: by the key its
+// server gave it, which no read's latency moves. A request cut off, or one
+// from before the model loaded now, is left out.
+func (b *rateBook) record(t time.Time, q Request) {
+	if q.End == nil || t.Sub(*q.End) > meanWindow || (q.readSec <= 0 && q.outSec <= 0) || q.Incomplete || q.End.Before(b.since) {
+		return
+	}
+	key := q.key
+	if key == "" {
+		key = fmt.Sprintf("%s|%d|%d|%v|%v", q.Source, q.Start.UnixMilli(), q.End.UnixMilli(), deref0(q.Prompt), deref0(q.Output))
+	}
 	if b.counted == nil {
 		b.counted = map[string]time.Time{}
 	}
@@ -103,10 +124,10 @@ func (b *rateBook) mean10m(t time.Time) (prefill, decode *float64) {
 			}
 		}
 		if prefill == nil && c.readSec > 0 {
-			prefill = ptr(round(c.readTok/c.readSec, 1))
+			prefill = fin(round(c.readTok/c.readSec, 1))
 		}
 		if decode == nil && c.outSec > 0 {
-			decode = ptr(round(c.outTok/c.outSec, 1))
+			decode = fin(round(c.outTok/c.outSec, 1))
 		}
 	}
 	return prefill, decode
@@ -135,17 +156,20 @@ func best(t time.Time, bySource map[string][]Request) []Request {
 // rates fills in a request's speeds from what it measured.
 func (q *Request) rates() {
 	if q.Prefill == nil && q.readSec > 0 {
-		q.Prefill = ptr(round(q.readTok/q.readSec, 1))
+		q.Prefill = fin(round(q.readTok/q.readSec, 1))
 	}
 	if q.Decode == nil && q.outSec > 0 {
-		q.Decode = ptr(round(q.outTok/q.outSec, 1))
+		q.Decode = fin(round(q.outTok/q.outSec, 1))
 	}
 }
 
-func (q Request) timed() bool { return q.PromptMs != nil || q.DecodeMs != nil || q.TTFT != nil }
+// timed is whether a request carries the engine's own timings of its reading
+// and writing.
+func (q Request) timed() bool { return q.PromptMs != nil && q.DecodeMs != nil }
 
 // engineRates are an engine's speeds: its last request's, the last 10
-// minutes', and since it started (from its totals).
+// minutes', and since it started (from its totals: those of its timed
+// requests, where it gives them apart).
 func engineRates(t time.Time, last *Request, b *rateBook, totals *Totals) *Rates {
 	r := &Rates{}
 	if last != nil {
@@ -160,11 +184,18 @@ func engineRates(t time.Time, last *Request, b *rateBook, totals *Totals) *Rates
 	}
 	r.Prefill.Mean10m, r.Decode.Mean10m = b.mean10m(t)
 	if totals != nil {
-		if totals.ReadTokens != nil && totals.PromptSeconds != nil && *totals.PromptSeconds > 0 {
-			r.Prefill.Mean = ptr(round(float64(*totals.ReadTokens) / *totals.PromptSeconds, 1))
+		read, readSec, out, outSec := totals.ReadTokens, totals.PromptSeconds, totals.OutputTokens, totals.DecodeSeconds
+		if d := totals.Timed; d != nil {
+			read, readSec, out, outSec = nil, d.PromptSeconds, d.OutputTokens, d.DecodeSeconds
+			if d.PromptTokens != nil {
+				read = ptr(max(0, *d.PromptTokens-deref64(d.CachedTokens)))
+			}
 		}
-		if totals.OutputTokens != nil && totals.DecodeSeconds != nil && *totals.DecodeSeconds > 0 {
-			r.Decode.Mean = ptr(round(float64(*totals.OutputTokens) / *totals.DecodeSeconds, 1))
+		if read != nil && readSec != nil && *readSec > 0 {
+			r.Prefill.Mean = fin(round(float64(*read) / *readSec, 1))
+		}
+		if out != nil && outSec != nil && *outSec > 0 {
+			r.Decode.Mean = fin(round(float64(*out) / *outSec, 1))
 		}
 	}
 	if r.Prefill.Last == nil && r.Decode.Last == nil && r.TTFT == nil && r.Prefill.Mean10m == nil && r.Decode.Mean10m == nil &&
@@ -176,12 +207,19 @@ func engineRates(t time.Time, last *Request, b *rateBook, totals *Totals) *Rates
 
 // withEffort gives each request the effort and budget its front recorded:
 // the front record that started closest to it, from `before` ahead of it to
-// a second after it ended, each used once. With fix, a request whose start
-// the sampler didn't see takes the front's start, and its time to first token
-// from that. ai-dash's withEffort (LocalAI/dash/match.ts).
-func withEffort(rows []Request, front []Request, before time.Duration, used map[int64]bool, fix bool) {
+// a second after it ended, each used once (used: by key, with its start).
+// With fix, a request whose start the sampler didn't see takes the front's
+// start, and its time to first token from that. ai-dash's withEffort
+// (LocalAI/dash/match.ts).
+func withEffort(rows []Request, front []Request, before time.Duration, used map[string]time.Time, fix bool) {
 	if used == nil {
-		used = map[int64]bool{}
+		used = map[string]time.Time{}
+	}
+	keyOf := func(f *Request) string {
+		if f.key != "" {
+			return f.key
+		}
+		return fmt.Sprint(f.Start.UnixMilli())
 	}
 	for i := range rows {
 		r := &rows[i]
@@ -194,7 +232,7 @@ func withEffort(rows []Request, front []Request, before time.Duration, used map[
 		var gap time.Duration
 		for j := range front {
 			f := &front[j]
-			if f.Start.Before(r.Start.Add(-before)) || f.Start.After(until) || used[f.Start.UnixMilli()] {
+			if _, taken := used[keyOf(f)]; taken || f.Start.Before(r.Start.Add(-before)) || f.Start.After(until) {
 				continue
 			}
 			if d := f.Start.Sub(r.Start).Abs(); pick == nil || d < gap {
@@ -204,12 +242,12 @@ func withEffort(rows []Request, front []Request, before time.Duration, used map[
 		if pick == nil {
 			continue
 		}
-		used[pick.Start.UnixMilli()] = true
+		used[keyOf(pick)] = pick.Start
 		r.Effort, r.Budget = pick.Effort, pick.Budget
 		if fix && r.TTFT == nil && pick.Start.Before(r.Start) {
 			r.Start = pick.Start
 			if !r.firstToken.IsZero() {
-				r.TTFT = ptr(round(r.firstToken.Sub(r.Start).Seconds(), 3))
+				r.TTFT = fin(round(r.firstToken.Sub(r.Start).Seconds(), 3))
 			}
 		}
 	}
@@ -218,6 +256,13 @@ func withEffort(rows []Request, front []Request, before time.Duration, used map[
 func deref0(p *int) int {
 	if p == nil {
 		return -1
+	}
+	return *p
+}
+
+func deref64(p *int64) int64 {
+	if p == nil {
+		return 0
 	}
 	return *p
 }

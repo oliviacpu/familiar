@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -128,7 +129,7 @@ func (c *Collector) refreshRouter(ctx context.Context, e *engine, onLive func(Li
 
 	var off time.Duration
 	if a.Now != nil {
-		off = skew(ptr(*a.Now/1000), now)
+		off = e.skewOf(ptr(*a.Now/1000), now)
 	}
 	var top int64
 	var newest *routerCall
@@ -172,7 +173,7 @@ func (c *Collector) refreshRouter(ctx context.Context, e *engine, onLive func(Li
 		rv.Calls = &top
 	}
 	if newest != nil && *newest.First >= *newest.Start {
-		rv.TTFT = ptr(round((*newest.First-*newest.Start)/1000, 3))
+		rv.TTFT = fin(round((*newest.First-*newest.Start)/1000, 3))
 	}
 	r := &routed{origins: map[string]string{}, live: a.Live, recent: a.Recent, off: off}
 	for _, h := range a.Hosts {
@@ -201,9 +202,10 @@ func (c *Collector) refreshRouter(ctx context.Context, e *engine, onLive func(Li
 	return c.routerIdle
 }
 
-// setRouter publishes a read of the router, and tells onLive about calls
-// running on, and just finished on, engines that report nothing live
-// themselves (Ollama).
+// setRouter publishes a read of the router, and tells onLive (through the
+// router's read, once stored) about calls running on, and just finished on,
+// engines that report nothing live themselves (Ollama). Such an engine's view
+// takes a call that just finished before onLive hears of it.
 func (c *Collector) setRouter(e *engine, rv Router, r *routed, now time.Time, onLive func(LiveUpdate)) {
 	c.mu.Lock()
 	c.router, c.routed = &rv, r
@@ -234,19 +236,38 @@ func (c *Collector) setRouter(e *engine, rv Router, r *routed, now time.Time, on
 		case l != nil:
 			t.busy[x.e] = true
 			if onLive != nil {
-				onLive(LiveUpdate{Engine: x.e.cfg.Name, At: now, Live: *l})
+				e.out = append(e.out, LiveUpdate{Engine: x.e.cfg.Name, At: now, Live: *l})
 			}
 		case t.busy[x.e]:
 			delete(t.busy, x.e)
+			c.restate(x.e, now)
 			if onLive != nil {
 				u := LiveUpdate{Engine: x.e.cfg.Name, At: now, Live: Live{Phase: PhaseIdle}}
 				if recs := r.requests(keys, false); len(recs) > 0 {
 					u.Ended = &recs[0]
 				}
-				onLive(u)
+				e.out = append(e.out, u)
 			}
 		}
 	}
+}
+
+// restate gives an engine that reports nothing live itself its view again
+// with the router's newest calls in it: its last request, and its speeds.
+// The router's read holds the router's lock; this takes the engine's, which
+// is never held while asking for the router's.
+func (c *Collector) restate(e *engine, now time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c.mu.Lock()
+	v, ok := c.views[e]
+	c.mu.Unlock()
+	if !ok {
+		return
+	}
+	v.Recent, v.Last, v.Rates = nil, nil, nil
+	c.finishView(e, &v, now)
+	c.publish(e, v)
 }
 
 // keysFor is the router's hosts that are the server at url, which must be on
@@ -285,7 +306,7 @@ func (r *routed) liveOn(keys map[string]bool) *Live {
 	if q.First != nil {
 		l.Phase = PhaseDecode
 		if *q.First >= *q.Start {
-			cur.TTFT = ptr(round((*q.First-*q.Start)/1000, 3))
+			cur.TTFT = fin(round((*q.First-*q.Start)/1000, 3))
 		}
 	}
 	return l
@@ -315,9 +336,10 @@ func (r *routed) requests(keys map[string]bool, timed bool) []Request {
 func (r *routed) request(q routerCall) Request {
 	end := msTime(*q.End, r.off)
 	out := Request{Source: SourceRouter, Model: short(deref(q.Model)), Start: msTime(*q.Start, r.off), End: &end,
-		Finish: finish(deref(q.Finish)), Effort: finish(deref(q.Effort))}
+		Finish: finish(deref(q.Finish)), Effort: finish(deref(q.Effort)),
+		key: "router|" + strconv.FormatInt(q.id(), 10) + "|" + strconv.FormatFloat(*q.Start, 'f', -1, 64)}
 	if q.First != nil && *q.First >= *q.Start {
-		out.TTFT = ptr(round((*q.First-*q.Start)/1000, 3))
+		out.TTFT = fin(round((*q.First-*q.Start)/1000, 3))
 		out.firstToken = msTime(*q.First, r.off)
 	}
 	if u := q.Usage; u != nil {
@@ -334,7 +356,7 @@ func (r *routed) request(q routerCall) Request {
 			out.outTok, out.outSec = *u.Output, *u.DecodeMs/1000
 		}
 		if u.Prompt != nil && *u.Prompt > 0 && u.Cached != nil {
-			out.CacheHit = ptr(round(100**u.Cached / *u.Prompt, 1))
+			out.CacheHit = fin(round(100**u.Cached / *u.Prompt, 1))
 		}
 	}
 	return out

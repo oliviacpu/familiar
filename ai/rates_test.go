@@ -64,9 +64,9 @@ func TestBestSource(t *testing.T) {
 	now := at(time.Hour)
 	rec := func(src string, ago time.Duration, timed bool) Request {
 		e := now.Add(-ago)
-		q := Request{Source: src, Start: e.Add(-time.Second), End: &e}
+		q := Request{Source: src, Start: e.Add(-time.Second), End: &e, TTFT: ptr(0.5)}
 		if timed {
-			q.TTFT = ptr(0.5)
+			q.PromptMs, q.DecodeMs = ptr(300.0), ptr(700.0)
 		}
 		return q
 	}

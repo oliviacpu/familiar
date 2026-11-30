@@ -107,14 +107,21 @@ type Request struct {
 	Finish   string     `json:"finish,omitempty"`    // stop, length…
 	Effort   string     `json:"effort,omitempty"`    // what the front ran it at
 	Budget   *int       `json:"budget,omitempty"`    // its thinking budget
+	// Incomplete: it was cut off, or Familiar lost sight of it before it
+	// ended. Kept with its counts; its speeds never count.
+	Incomplete bool `json:"incomplete,omitempty"`
 
 	// What it measured, for the 10-minute means: tokens read and the seconds
-	// that took, tokens written and theirs. When its first token came.
+	// that took, tokens written and theirs. When its first token came. key is
+	// how its server knows it (PolyStrata's time, the router's call id, the
+	// front's start), for counting it once.
 	readTok, readSec, outTok, outSec float64
 	firstToken                       time.Time
+	key                              string
 }
 
-// Totals are an engine's counters since it started.
+// Totals are an engine's counters since it started: a front's since the
+// front started, across models.
 type Totals struct {
 	Since         *time.Time `json:"since,omitempty"`
 	Requests      *int64     `json:"requests,omitempty"`
@@ -124,6 +131,20 @@ type Totals struct {
 	OutputTokens  *int64     `json:"output_tokens,omitempty"`
 	PromptSeconds *float64   `json:"prompt_seconds,omitempty"`
 	DecodeSeconds *float64   `json:"decode_seconds,omitempty"`
+	// Timed are the totals of the requests that carried their timings (a
+	// front's, with LocalAI's request timings): the lifetime means are these.
+	Timed *TimedTotals `json:"timed,omitempty"`
+}
+
+// TimedTotals are a front's totals of the requests whose replies gave their
+// timings.
+type TimedTotals struct {
+	Requests      *int64   `json:"requests,omitempty"`
+	PromptTokens  *int64   `json:"prompt_tokens,omitempty"` // cached ones included
+	CachedTokens  *int64   `json:"cached_tokens,omitempty"`
+	OutputTokens  *int64   `json:"output_tokens,omitempty"`
+	PromptSeconds *float64 `json:"prompt_seconds,omitempty"`
+	DecodeSeconds *float64 `json:"decode_seconds,omitempty"`
 }
 
 // Rates are an engine's reading (prefill) and writing (decode) speeds.
@@ -137,7 +158,7 @@ type Rates struct {
 type Rate struct {
 	Last    *float64   `json:"last,omitempty"`     // the last request's
 	Mean10m *float64   `json:"mean_10m,omitempty"` // over the last 10 minutes
-	Mean    *float64   `json:"mean,omitempty"`     // since the engine started
+	Mean    *float64   `json:"mean,omitempty"`     // since the engine started (a front: across its models)
 	Source  string     `json:"source,omitempty"`
 	Model   string     `json:"model,omitempty"`
 	At      *time.Time `json:"at,omitempty"`

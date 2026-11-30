@@ -60,8 +60,19 @@ func TestRouterState(t *testing.T) {
 
 	var mu sync.Mutex
 	var updates []LiveUpdate
-	onLive := func(u LiveUpdate) { mu.Lock(); updates = append(updates, u); mu.Unlock() }
-	c, _ := testCollector(t, clk, []EngineConfig{{Name: "ollama", Kind: KindOllama, URL: ollama.srv.URL},
+	var c *Collector
+	onLive := func(u LiveUpdate) {
+		mu.Lock()
+		updates = append(updates, u)
+		mu.Unlock()
+		// When a routed call ends, the snapshot already has it.
+		if u.Engine == "ollama" && u.Ended != nil {
+			if o := engineNamed(t, c.Snapshot(), "ollama"); o.Last == nil || o.Last.End == nil || !o.Last.End.Equal(*u.Ended.End) {
+				t.Errorf("the snapshot when Ollama's call ended: %+v, ended %+v", o.Last, u.Ended)
+			}
+		}
+	}
+	c, _ = testCollector(t, clk, []EngineConfig{{Name: "ollama", Kind: KindOllama, URL: ollama.srv.URL},
 		{Name: "front", Kind: KindSwap, URL: front.srv.URL}}, []EngineConfig{{Name: "router", Kind: KindRouter, URL: r.srv.URL}})
 	c.pass(context.Background(), onLive)
 	var rt *engine

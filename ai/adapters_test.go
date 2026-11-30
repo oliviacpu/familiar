@@ -40,6 +40,7 @@ llamacpp:n_tokens_max 30000
 func TestFrontStates(t *testing.T) {
 	clk := newClock()
 	f := newFakeSwap(t, clk)
+	f.skew = 1500 * time.Millisecond // rgb's clock, ahead of ours
 	c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
 	c.Once(context.Background())
 
@@ -70,7 +71,7 @@ func TestFrontStates(t *testing.T) {
 	// rgb with PolyStrata: its window, slot, version, totals and own records.
 	t0 := clk.Now()
 	f.set(func(f *fakeSwap) {
-		f.state, f.gpu, f.skew = frontPoly, true, 1500*time.Millisecond
+		f.state, f.gpu = frontPoly, true
 		f.poly.finished = 7
 		f.poly.records = []map[string]any{
 			{"time": float64(t0.Add(f.skew).Add(-time.Minute).UnixNano()) / 1e9, "duration_s": 9.1, "finish": "stop", "prompt_tokens": 14202,
@@ -117,8 +118,8 @@ func TestFrontStates(t *testing.T) {
 	if v.Recent[1].Finish != "" || *v.Recent[1].Prefill != 2000 {
 		t.Errorf("older record: %+v", v.Recent[1])
 	}
-	fr := frontRequests(swapAnswer{Now: ptr(float64(clk.Now().Add(1500 * time.Millisecond).UnixMilli())),
-		Requests: []frontReq{{Start: ptr(float64(clk.Now().Add(1500*time.Millisecond - 70*time.Second).UnixMilli())), Effort: ptr("high")}}}, clk.Now())
+	fr := frontRequests(swapAnswer{Requests: []frontReq{{Start: ptr(float64(clk.Now().Add(1500*time.Millisecond - 70*time.Second).UnixMilli())),
+		Effort: ptr("high")}}}, skew(ptr(float64(clk.Now().Add(1500*time.Millisecond).UnixMilli())/1000), clk.Now()))
 	if len(fr) != 1 || !fr[0].Start.Equal(clk.Now().Add(-70*time.Second)) || fr[0].Effort != "high" {
 		t.Errorf("front records on our clock: %+v", fr)
 	}
@@ -242,9 +243,9 @@ func TestLlamaServer(t *testing.T) {
 }
 
 func TestParseProm(t *testing.T) {
-	m := parseProm([]byte(llamaProm + "x{a=\"1\"} 2\nx{a=\"2\",b=\"}\"} 3 1700000000\nbroken\ny NaN\n"))
-	if m[promPromptTokens] != 120000 || m[promOutputSeconds] != 180 || m["x"] != 5 || len(m) != 10 {
-		t.Errorf("%v", m)
+	m := parseProm([]byte(llamaProm + "x{a=\"1\"} 2\nx{a=\"2\",b=\"}\"} 3 1700000000\nbroken\ny NaN\nz +Inf\nx{a=\"3\"} -Inf\n"))
+	if m[promPromptTokens] != 120000 || m[promOutputSeconds] != 180 || m["x"] != 5 || len(m) != 9 {
+		t.Errorf("%v", m) // NaN and infinities can't be sent as JSON: they're left out
 	}
 }
 
@@ -361,5 +362,221 @@ func TestModelFileSizes(t *testing.T) {
 	}
 	if name, size := c.modelFile(e, first); name != "gemma[4]-00001-of-00002.gguf" || size == nil || *size != 150 {
 		t.Errorf("%q %v", name, size)
+	}
+}
+
+// LocalAI's front records each request's timings: a record with prompt_ms and
+// decode_ms is timed, and its speeds count; one cut off (complete false) is
+// kept and never counted; one without timings (mlx-lm's) is kept with its
+// counts. The lifetime means come from the totals of the timed requests only.
+func TestFrontRecordsWithTimings(t *testing.T) {
+	clk := newClock()
+	f := newFakeSwap(t, clk)
+	f.set(func(f *fakeSwap) { f.state = frontMLX })
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
+	c.Once(context.Background())
+	var start float64
+	f.set(func(f *fakeSwap) {
+		start = f.now()
+		f.requests = []map[string]any{
+			// still running: no record yet
+			{"start": start - 2_000, "model": "qwen3.6:35b-mac", "effort": "low", "budget": 4096, "path": "/v1/chat/completions", "status": 200,
+				"first_ms": 600, "end": nil, "prompt": nil, "cached": nil, "output": nil, "prompt_ms": nil, "decode_ms": nil,
+				"prompt_tps": nil, "decode_tps": nil, "finish": nil, "complete": nil},
+			{"start": start - 30_000, "model": "qwen3.6:35b-mac", "effort": nil, "budget": nil, "path": "/v1/chat/completions", "status": 200,
+				"first_ms": 900, "end": start - 29_000, "prompt": 500, "cached": 0, "output": 5, "prompt_ms": 100, "decode_ms": 100,
+				"prompt_tps": 5000, "decode_tps": 50, "finish": nil, "complete": false},
+			{"start": start - 60_000, "model": "qwen3.6:35b-mac", "effort": "high", "budget": 8192, "path": "/v1/chat/completions", "status": 200,
+				"first_ms": 1800, "end": start - 51_000, "prompt": 12000, "cached": 8000, "output": 300, "prompt_ms": 1600, "decode_ms": 6000,
+				"prompt_tps": nil, "decode_tps": nil, "finish": "stop", "complete": true},
+			{"start": start - 120_000, "model": "qwen3.6:35b-mac", "effort": nil, "budget": nil, "path": "/v1/messages", "status": 200,
+				"first_ms": 700, "end": start - 115_000, "prompt": 3000, "cached": 0, "output": 100, "prompt_ms": nil, "decode_ms": nil,
+				"prompt_tps": nil, "decode_tps": nil, "finish": "end_turn", "complete": true},
+		}
+		f.totals = map[string]any{"since": start - 3_600_000, "requests": 3, "prompt": 15500, "cached": 8000, "output": 405,
+			"prompt_ms": 1700, "decode_ms": 6100,
+			"timed": map[string]any{"requests": 2, "prompt": 12500, "cached": 8000, "output": 305, "prompt_ms": 1700, "decode_ms": 6100}}
+	})
+	v := frontNow(t, c, clk)
+	if v.Last == nil || v.Last.Source != SourceFront || len(v.Recent) != 3 {
+		t.Fatalf("records: %+v", v.Recent)
+	}
+	cut, done, counts := v.Recent[0], v.Recent[1], v.Recent[2]
+	if out, _ := json.Marshal(cut); !strings.Contains(string(out), `"incomplete":true`) || cut.Prefill != nil || cut.Decode != nil || !is(cut.Output, 5) {
+		t.Errorf("cut off: %s", out)
+	}
+	if *done.Prefill != 2500 || *done.Decode != 50 || *done.TTFT != 1.8 || *done.CacheHit != 66.7 || done.Finish != "stop" ||
+		done.Effort != "high" || !is(done.Budget, 8192) || !is(done.Prompt, 12000) || !done.End.Equal(time.UnixMilli(int64(start-51_000))) {
+		t.Errorf("timed: %+v", done)
+	}
+	if counts.Prefill != nil || counts.Decode != nil || !is(counts.Output, 100) || *counts.TTFT != 0.7 || counts.Finish != "end_turn" {
+		t.Errorf("counts only: %+v", counts)
+	}
+	r := v.Rates
+	if r == nil || *r.Prefill.Mean10m != 2500 || *r.Decode.Mean10m != 50 || *r.Prefill.Mean != 2647.1 || *r.Decode.Mean != 50 {
+		t.Errorf("rates: %+v", r)
+	}
+	if v.Totals == nil || *v.Totals.Requests != 3 || *v.Totals.PromptTokens != 15500 || *v.Totals.OutputTokens != 405 {
+		t.Errorf("totals: %+v", v.Totals)
+	}
+}
+
+// A record is counted once in the 10-minute means, however long each read
+// takes: the server's clock read against ours moves with that.
+func TestRecordsCountOnceWhateverTheReadsTake(t *testing.T) {
+	clk := newClock()
+	f := newFakeSwap(t, clk)
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
+	f.set(func(f *fakeSwap) {
+		f.state, f.skew = frontPoly, 1500*time.Millisecond
+		f.poly.records = []map[string]any{{"time": float64(clk.Now().Add(f.skew).Add(-time.Minute).UnixNano()) / 1e9, "duration_s": 9.1,
+			"prompt_tokens": 14202, "reused": 8192, "prompt_read": 6010, "output_tokens": 90, "prompt_ms": 7780.9, "decode_ms": 1343.2}}
+		start := f.now() - 70_000
+		f.requests = []map[string]any{{"start": start, "model": "inkling-2-mini:26b", "first_ms": 1000, "end": start + 9000, "prompt": 14202,
+			"cached": 8192, "output": 90, "prompt_ms": 7780.9, "decode_ms": 1343.2, "complete": true}}
+	})
+	c.Once(context.Background())
+	for i := range 12 {
+		f.set(func(f *fakeSwap) { f.jitter = time.Duration(i%5-2) * 170 * time.Millisecond })
+		frontNow(t, c, clk)
+	}
+	per := map[string]int{}
+	for _, w := range c.engines[0].book.ring {
+		per[w.source]++
+	}
+	if per[SourceEngine] != 1 || per[SourceFront] != 1 {
+		t.Errorf("ring entries by source: %v", per)
+	}
+}
+
+func llamaBusy(task, read, decoded int) map[string]any {
+	return map[string]any{"id_task": task, "is_processing": true, "n_prompt_tokens_processed": read, "n_prompt_tokens_cache": 0,
+		"next_token": []any{map[string]any{"n_decoded": decoded}}}
+}
+
+// A request in flight when /slots stops answering ends, as cut off, after 5
+// failed reads, or at once when the front says nothing runs; the engine goes
+// back to the idle pace.
+func TestBusyEndsWhenReadsFail(t *testing.T) {
+	clk := newClock()
+	ctx := context.Background()
+	f := newFakeSwap(t, clk)
+	f.set(func(f *fakeSwap) { f.state, f.prom = frontLlama, llamaProm })
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
+	e := c.engines[0]
+	c.pass(ctx, nil)
+	f.set(func(f *fakeSwap) { f.slot, f.active = llamaBusy(1, 4096, 10), 1 })
+	clk.add(time.Second)
+	c.refresh(ctx, e, nil)
+	if v := engineNamed(t, c.Snapshot(), "front"); !v.Busy || v.Live.Current == nil {
+		t.Fatalf("busy: %+v", v)
+	}
+	f.set(func(f *fakeSwap) { f.fail = map[string]int{"/slots": 500} })
+	var next time.Duration
+	for range 5 {
+		clk.add(time.Second)
+		next = c.refresh(ctx, e, nil)
+	}
+	v := engineNamed(t, c.Snapshot(), "front")
+	if e.samp.busy() || v.Busy || v.Live.Current != nil || next != idleEvery {
+		t.Errorf("after 5 failed reads: busy %v %v, next in %v, %+v", e.samp.busy(), v.Busy, next, v.Live)
+	}
+	if out, _ := json.Marshal(v.Last); v.Last == nil || !strings.Contains(string(out), `"incomplete":true`) || v.Last.Decode != nil {
+		t.Errorf("last: %s", out)
+	}
+
+	f.set(func(f *fakeSwap) { f.fail, f.slot = nil, llamaBusy(2, 2048, 0) })
+	clk.add(time.Second)
+	c.refresh(ctx, e, nil)
+	if !e.samp.busy() {
+		t.Fatal("the next request wasn't seen")
+	}
+	f.set(func(f *fakeSwap) { f.fail, f.active = map[string]int{"/slots": 500}, 0 })
+	clk.add(idleEvery)
+	c.refresh(ctx, e, nil)
+	if e.samp.busy() {
+		t.Error("still busy when the front says nothing runs")
+	}
+}
+
+// A sample is stamped when its answer arrived, not when the read began.
+func TestSamplesAreStampedWhenTheyArrive(t *testing.T) {
+	clk := newClock()
+	ctx := context.Background()
+	f := newFakeSwap(t, clk)
+	f.set(func(f *fakeSwap) { f.state, f.prom = frontLlama, llamaProm })
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
+	e := c.engines[0]
+	c.pass(ctx, nil)
+	f.set(func(f *fakeSwap) {
+		f.slot, f.latency = llamaBusy(1, 4096, 0), map[string]time.Duration{"/slots": 700 * time.Millisecond}
+	})
+	clk.add(time.Second)
+	began := clk.Now()
+	c.refresh(ctx, e, nil)
+	v := engineNamed(t, c.Snapshot(), "front")
+	want := began.Add(700 * time.Millisecond)
+	if h := v.History[len(v.History)-1]; !h.T.Equal(want) || !v.Live.Current.Start.Equal(want) {
+		t.Errorf("sample at %v, request from %v, want %v", h.T, v.Live.Current.Start, want)
+	}
+}
+
+// A llama-server behind a front whose /props failed once is found again.
+func TestFrontFindsLlamaServerAfterAFailedProps(t *testing.T) {
+	clk := newClock()
+	f := newFakeSwap(t, clk)
+	f.set(func(f *fakeSwap) { f.state, f.prom, f.fail = frontLlama, llamaProm, map[string]int{"/props": 500} })
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
+	c.Once(context.Background())
+	f.set(func(f *fakeSwap) { f.fail = nil })
+	clk.add(61 * time.Second)
+	c.refresh(context.Background(), c.engines[0], nil)
+	if v := engineNamed(t, c.Snapshot(), "front"); v.Backend != BackendLlama || v.Context == nil || *v.Context.Window != 65536 || v.Totals == nil {
+		t.Errorf("%+v", v)
+	}
+}
+
+// Another model loaded behind a front starts its 10-minute means again: the
+// last model's requests don't count for it.
+func TestModelChangeStartsTheMeansAgain(t *testing.T) {
+	clk := newClock()
+	f := newFakeSwap(t, clk)
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
+	f.set(func(f *fakeSwap) {
+		f.state = frontPoly
+		f.poly.records = []map[string]any{{"time": float64(clk.Now().Add(-time.Minute).UnixNano()) / 1e9, "duration_s": 9.1,
+			"prompt_tokens": 14202, "reused": 8192, "prompt_read": 6010, "output_tokens": 90, "prompt_ms": 7780.9, "decode_ms": 1343.2}}
+		start := f.now() - 70_000
+		f.requests = []map[string]any{{"start": start, "model": "inkling-2-mini:26b", "first_ms": 1000, "end": start + 9000, "prompt": 14202,
+			"cached": 8192, "output": 90, "prompt_ms": 7780.9, "decode_ms": 1343.2, "complete": true}}
+	})
+	c.Once(context.Background())
+	if v := frontNow(t, c, clk); v.Rates == nil || v.Rates.Prefill.Mean10m == nil || v.Rates.Decode.Mean10m == nil {
+		t.Fatalf("inkling's means: %+v", v.Rates)
+	}
+	f.set(func(f *fakeSwap) { f.state, f.prom = frontLlama, llamaProm })
+	frontNow(t, c, clk)
+	if v := frontNow(t, c, clk); v.Model != "qwen3.8:27b" || (v.Rates != nil && (v.Rates.Prefill.Mean10m != nil || v.Rates.Decode.Mean10m != nil)) {
+		t.Errorf("after the swap: %s %+v", v.Model, v.Rates)
+	}
+}
+
+// A front that stops answering mid-request says so in its own name, and
+// shows no request running.
+func TestFrontDownMidRequest(t *testing.T) {
+	clk := newClock()
+	f := newFakeSwap(t, clk)
+	f.set(func(f *fakeSwap) { f.state, f.prom = frontLlama, llamaProm })
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
+	c.Once(context.Background())
+	f.set(func(f *fakeSwap) { f.slot = llamaBusy(1, 4096, 10) })
+	clk.add(time.Second)
+	c.refresh(context.Background(), c.engines[0], nil)
+	f.set(func(f *fakeSwap) { f.down = true })
+	clk.add(time.Second)
+	c.refresh(context.Background(), c.engines[0], nil)
+	v := engineNamed(t, c.Snapshot(), "front")
+	if v.State != StateOff || v.Live == nil || v.Live.Current != nil || strings.Contains(v.Live.Note, "llama-server") || !strings.Contains(v.Live.Note, "front") {
+		t.Errorf("%+v %+v", v, v.Live)
 	}
 }
