@@ -420,7 +420,7 @@ func parseHermes(out []byte, windows hermesWindows) ([]Session, error) {
 			continue
 		}
 		s := Session{Harness: HarnessHermes, ID: clip(r.ID, 128), Parent: clip(r.Parent, 128), Subagent: r.Subagent != 0,
-			Model: clip(r.Model, 128), Origin: origin(r.BaseURL), Project: clip(r.Project, 128),
+			Model: clip(r.Model, 128), Origin: origin(r.BaseURL), Project: clip(homeAlias(r.Project), 128),
 			Started: unixSecs(r.Started), Updated: *updated, Ended: unixSecs(r.Ended),
 			Turns: int(r.Turns), Calls: int(r.Calls), Compactions: int(r.Compactions),
 			Tokens: SessionTokens{In: int64(r.In), Out: int64(r.Out), CacheRead: int64(r.CacheRead), CacheWrite: int64(r.CacheWrite), Reasoning: int64p(r.Reasoning)}}
@@ -728,7 +728,7 @@ func parseOpenCode(out []byte, providers map[string]openCodeProvider) ([]Session
 		}
 		p := providers[provider]
 		s := Session{Harness: HarnessOpenCode, ID: clip(r.ID, 128), Parent: clip(r.Parent, 128), Subagent: r.Parent != "",
-			Model: clip(model, 128), Origin: origin(p.baseURL()), Project: clip(r.Project, 128),
+			Model: clip(model, 128), Origin: origin(p.baseURL()), Project: clip(homeAlias(r.Project), 128),
 			Started: unixMillis(r.Started), Updated: *updated,
 			Turns: int(r.Turns), Calls: int(r.Calls), Compactions: int(r.Compactions),
 			Tokens: SessionTokens{In: int64(r.In), Out: int64(r.Out), CacheRead: int64(r.CacheRead), CacheWrite: int64(r.CacheWrite), Reasoning: int64p(r.Reasoning)}}
@@ -905,4 +905,13 @@ func val(f *float64) float64 {
 		return 0
 	}
 	return *f
+}
+
+// homeAlias publishes a folder named like the home folder as "~": SQLite hands back only the last part of the
+// working folder, and the home folder's last part is the account name.
+func homeAlias(name string) string {
+	if home, err := os.UserHomeDir(); err == nil && name != "" && name == filepath.Base(strings.TrimRight(home, `/\`)) {
+		return "~"
+	}
+	return name
 }
