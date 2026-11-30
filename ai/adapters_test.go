@@ -1,0 +1,269 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func frontNow(t *testing.T, c *Collector) Engine {
+	t.Helper()
+	c.refresh(context.Background(), c.engines[0], nil)
+	return engineNamed(t, c.Snapshot(), "front")
+}
+
+const llamaProm = `# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.
+# TYPE llamacpp:prompt_tokens_total counter
+llamacpp:prompt_tokens_total 120000
+llamacpp:prompt_seconds_total 60
+# TYPE llamacpp:tokens_predicted_total counter
+llamacpp:tokens_predicted_total 9000
+llamacpp:tokens_predicted_seconds_total 180
+llamacpp:n_decode_total 9100
+llamacpp:requests_processing 0
+llamacpp:requests_deferred 0
+llamacpp:n_tokens_max 30000
+`
+
+func TestFrontStates(t *testing.T) {
+	clk := newClock()
+	f := newFakeSwap(t, clk)
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "front", Kind: KindSwap, URL: f.srv.URL}}, nil)
+	c.Once(context.Background())
+
+	// The Mac's lazy front with nothing loaded: only /swap and /stats.
+	f.forget()
+	v := frontNow(t, c)
+	if v.State != StateUnloaded || v.Model != "" || v.Backend != "" || v.GPU != nil || len(v.Models) != 3 {
+		t.Errorf("lazy: %+v", v)
+	}
+	if !v.Models[1].Default || v.Models[1].Loaded {
+		t.Errorf("models: %+v", v.Models)
+	}
+	if got := f.seen(); !slices.Equal(got, []string{"/swap", "/stats"}) {
+		t.Errorf("lazy front asked %v", got)
+	}
+
+	for _, s := range []struct{ state, want string }{{frontEmpty, StateUnloaded}, {frontSwapping, StateLoading}, {frontPaused, StatePaused}} {
+		f.set(func(f *fakeSwap) { f.state = s.state })
+		f.forget()
+		if v := frontNow(t, c); v.State != s.want {
+			t.Errorf("%s: %+v", s.state, v)
+		}
+		if got := f.seen(); !slices.Equal(got, []string{"/swap", "/stats"}) {
+			t.Errorf("%s: asked %v", s.state, got)
+		}
+	}
+
+	// rgb with PolyStrata: its window, slot, version, totals and own records.
+	f.set(func(f *fakeSwap) {
+		f.state, f.gpu, f.skew = frontPoly, true, 1500*time.Millisecond
+		f.poly.finished = 7
+		f.poly.records = []map[string]any{
+			{"time": float64(clk.Now().Add(f.skew).Add(-time.Minute).UnixNano()) / 1e9, "duration_s": 9.1, "finish": "stop", "prompt_tokens": 14202,
+				"reused": 8192, "prompt_read": 6010, "output_tokens": 90, "first_engine_token_s": 7.783, "prompt_ms": 7780.9,
+				"decode_ms": 1343.2, "decode_tok_s": 67.0, "hit_rate": 0.987},
+			{"time": float64(clk.Now().Add(f.skew).Add(-2*time.Minute).UnixNano()) / 1e9, "duration_s": 3, "finish": "<b>free text</b>",
+				"prompt_tokens": 1000, "reused": 0, "output_tokens": 10, "prompt_ms": 500, "decode_ms": 200},
+		}
+		f.requests = []map[string]any{{"start": f.now() - 70_000, "model": "inkling-2-mini:26b", "effort": "high", "budget": 24576}}
+	})
+	v = frontNow(t, c)
+	if v.State != StateIdle || v.Backend != BackendPolyStrata || v.Model != "inkling-2-mini:26b" || v.Version != "PolyStrata 0.1.66" {
+		t.Errorf("polystrata: %+v", v)
+	}
+	if v.GPU == nil || v.GPU.Name != "NVIDIA GeForce RTX 4070" || *v.GPU.MemTotal != 12282 {
+		t.Errorf("gpu: %+v", v.GPU)
+	}
+	if v.Context == nil || *v.Context.Window != 65536 || *v.Context.Used != 14398 || *v.Context.Fill != 22 {
+		t.Errorf("context: %+v", v.Context)
+	}
+	m := v.Models[0]
+	if !m.Loaded || m.ID != "inkling-2-mini:26b" || m.File != "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf" || m.SizeBytes == nil || *m.SizeBytes != 4096 {
+		t.Errorf("loaded model: %+v", m)
+	}
+	if v.Totals == nil || *v.Totals.Requests != 7 || *v.Totals.ReadTokens != 60000 || *v.Totals.DecodeSeconds != 150 ||
+		v.Totals.Since.Sub(clk.Now().Add(-time.Hour)).Abs() > time.Millisecond {
+		t.Errorf("totals: %+v", v.Totals)
+	}
+	if v.Last == nil || len(v.Recent) != 2 {
+		t.Fatalf("records: %+v", v.Recent)
+	}
+	l := v.Last
+	wantEnd := clk.Now().Add(-time.Minute)
+	if l.Source != SourceEngine || *l.Prompt != 14202 || *l.Cached != 8192 || *l.Output != 90 || *l.TTFT != 7.783 ||
+		*l.Prefill != 772.4 || *l.Decode != 67 || *l.CacheHit != 57.7 || l.Finish != "stop" || l.Model != "inkling-2-mini:26b" {
+		t.Errorf("last: %+v", l)
+	}
+	if d := l.End.Sub(wantEnd); d > time.Millisecond || d < -time.Millisecond {
+		t.Errorf("end %v, want %v (on our clock)", l.End, wantEnd)
+	}
+	if d := l.End.Sub(l.Start); d != 9100*time.Millisecond {
+		t.Errorf("took %v", d)
+	}
+	if v.Recent[1].Finish != "" || *v.Recent[1].Prefill != 2000 {
+		t.Errorf("older record: %+v", v.Recent[1])
+	}
+	fr := frontRequests(swapAnswer{Now: ptr(float64(clk.Now().Add(1500 * time.Millisecond).UnixMilli())),
+		Requests: []frontReq{{Start: ptr(float64(clk.Now().Add(1500*time.Millisecond - 70*time.Second).UnixMilli())), Effort: ptr("high")}}}, clk.Now())
+	if len(fr) != 1 || !fr[0].Start.Equal(clk.Now().Add(-70*time.Second)) || fr[0].Effort != "high" {
+		t.Errorf("front records on our clock: %+v", fr)
+	}
+
+	f.set(func(f *fakeSwap) {
+		f.poly.state, f.poly.promptTokens, f.poly.promptRead, f.poly.promptTotal, f.poly.reused, f.poly.generated = "generating", 30000, 6000, 6000, 24000, 40
+	})
+	if v = frontNow(t, c); v.State != StateBusy || !v.Busy || *v.Context.Used != 30040 {
+		t.Errorf("polystrata writing: %+v %+v", v, v.Context)
+	}
+
+	// llama-server behind the front: /props, /slots and Prometheus /metrics.
+	f.set(func(f *fakeSwap) {
+		f.state, f.prom, f.poly = frontLlama, llamaProm, polyLiveState{state: "idle"}
+		f.slot["n_prompt_tokens"] = 20000
+	})
+	f.forget()
+	v = frontNow(t, c)
+	if v.State != StateIdle || v.Backend != BackendLlama || v.Version != "b9982-abc" || v.Model != "qwen3.8:27b" {
+		t.Errorf("llama: %+v", v)
+	}
+	if *v.Context.Window != 65536 || *v.Context.Used != 20000 {
+		t.Errorf("llama context: %+v", v.Context)
+	}
+	if v.Totals == nil || *v.Totals.ReadTokens != 120000 || *v.Totals.OutputTokens != 9000 || *v.Totals.PromptSeconds != 60 || v.Totals.Requests != nil {
+		t.Errorf("llama totals: %+v", v.Totals)
+	}
+	if got := f.seen(); !slices.Equal(got, []string{"/swap", "/stats", "/health", "/props", "/slots", "/metrics"}) {
+		t.Errorf("llama: asked %v", got)
+	}
+
+	// The MLX server: /slots only, and no /props after the first look.
+	f.set(func(f *fakeSwap) {
+		f.state = frontMLX
+		f.slot = map[string]any{"id": 0, "id_task": 3, "is_processing": true, "n_prompt_tokens_processed": 500,
+			"n_prompt_tokens_cache": 30000, "next_token": []any{map[string]any{"n_decoded": 12}}}
+	})
+	v = frontNow(t, c)
+	f.forget()
+	v = frontNow(t, c)
+	if v.Backend != BackendMLX || v.State != StateBusy || v.Context == nil || *v.Context.Used != 30512 || v.Context.Window != nil {
+		t.Errorf("mlx: %+v %+v", v, v.Context)
+	}
+	if got := f.seen(); !slices.Equal(got, []string{"/swap", "/stats", "/health", "/slots"}) {
+		t.Errorf("mlx: asked %v", got)
+	}
+	if loads, nonGET, queries := f.violations(); len(loads)+len(nonGET)+len(queries) > 0 {
+		t.Errorf("loads %v, non-GET %v, queries %v", loads, nonGET, queries)
+	}
+}
+
+func TestOllama(t *testing.T) {
+	clk := newClock()
+	f := newFakeOllama(t)
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "ollama", Kind: KindOllama, URL: f.srv.URL}}, nil)
+	v := engineNamed(t, ptr(c.Once(context.Background())), "ollama")
+	if v.State != StateUnloaded || v.Version != "0.40.19" || len(v.Models) != 2 || v.Context != nil || v.Model != "" {
+		t.Errorf("nothing loaded: %+v", v)
+	}
+	f.mu.Lock()
+	f.loaded = true
+	f.mu.Unlock()
+	clk.add(5 * time.Second)
+	c.refresh(context.Background(), c.engines[0], nil)
+	v = engineNamed(t, c.Snapshot(), "ollama")
+	m := v.Models[0]
+	if v.State != StateIdle || v.Model != "qwen3:8b" || *v.Context.Window != 16384 || !m.Loaded || *m.VRAMBytes != 6654289920 || *m.SizeBytes != 5225388164 ||
+		m.Quant != "Q4_K_M" || m.Params != "8.2B" || m.ExpiresAt == nil || v.Models[1].Loaded || *v.Models[1].SizeBytes != 3338801804 {
+		t.Errorf("loaded: %+v", v)
+	}
+	if bad := f.violations(); len(bad) > 0 {
+		t.Errorf("asked %v", bad)
+	}
+	f.mu.Lock()
+	paths := slices.Clone(f.paths)
+	f.mu.Unlock()
+	if n := strings.Count(strings.Join(paths, " "), "/api/tags"); n != 1 {
+		t.Errorf("/api/tags read %d times in 5 s", n)
+	}
+}
+
+func TestLlamaServer(t *testing.T) {
+	clk := newClock()
+	modelPath := filepath.Join(t.TempDir(), "gemma-4-26B-00001-of-00002.gguf")
+	os.WriteFile(modelPath, make([]byte, 100), 0o600)
+	os.WriteFile(strings.Replace(modelPath, "00001-of", "00002-of", 1), make([]byte, 50), 0o600)
+	var busy atomic.Bool
+	rec := &recorder{h: func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			fmt.Fprint(w, `{"object":"list","data":[{"id":"gemma-4","object":"model","owned_by":"llamacpp","meta":{"n_ctx_train":131072}}]}`)
+		case "/health":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/props":
+			json.NewEncoder(w).Encode(map[string]any{"default_generation_settings": map[string]any{"n_ctx": 32768}, "model_path": modelPath, "build_info": "b9982"})
+		case "/slots":
+			fmt.Fprintf(w, `[{"id":0,"id_task":4,"n_ctx":32768,"is_processing":false,"n_prompt_tokens":100},
+				{"id":1,"id_task":9,"n_ctx":32768,"is_processing":%v,"n_prompt_tokens":8192,"n_prompt_tokens_processed":2048,"n_prompt_tokens_cache":6144,"next_token":{"n_decoded":0}}]`, busy.Load())
+		case "/metrics":
+			w.WriteHeader(501)
+		}
+	}}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "gemma", Kind: KindLlama, URL: srv.URL}}, nil)
+	v := engineNamed(t, ptr(c.Once(context.Background())), "gemma")
+	if v.State != StateIdle || v.Model != "gemma-4" || v.Version != "b9982" || *v.Context.Window != 32768 || *v.Context.Used != 100 ||
+		v.Totals != nil || *v.Models[0].SizeBytes != 150 {
+		t.Errorf("idle: %+v", v)
+	}
+	busy.Store(true)
+	c.refresh(context.Background(), c.engines[0], nil)
+	if v = engineNamed(t, c.Snapshot(), "gemma"); v.State != StateBusy || *v.Context.Used != 8192 {
+		t.Errorf("busy: %+v", v)
+	}
+	for _, r := range rec.got() {
+		if !strings.HasPrefix(r, "GET ") || strings.Contains(r, "?") {
+			t.Errorf("sent %s", r)
+		}
+	}
+}
+
+func TestParseProm(t *testing.T) {
+	m := parseProm([]byte(llamaProm + "x{a=\"1\"} 2\nx{a=\"2\",b=\"}\"} 3 1700000000\nbroken\ny NaN\n"))
+	if m[promPromptTokens] != 120000 || m[promOutputSeconds] != 180 || m["x"] != 5 || len(m) != 10 {
+		t.Errorf("%v", m)
+	}
+}
+
+func TestSlots(t *testing.T) {
+	slots, ok := parseSlots([]byte(`[{"id":0,"id_task":2,"is_processing":false},
+		{"id":1,"id_task":7,"is_processing":true,"n_prompt_tokens_processed":300,"n_prompt_tokens_cache":9000,"next_token":[{"n_decoded":4}]},
+		{"id":2,"id_task":9,"is_processing":true,"next_token":{"n_decoded":1}}]`))
+	if !ok {
+		t.Fatal("not read")
+	}
+	if s := pickSlot(slots, nil); *s.task() != 9 || s.decoded() != 1 {
+		t.Errorf("newest busy: %+v", s)
+	}
+	if s := pickSlot(slots, ptr(7)); *s.task() != 7 || s.decoded() != 4 || *s.used() != 9304 {
+		t.Errorf("tracked: %+v", s)
+	}
+	if s := pickSlot(slots[:1], ptr(7)); *s.task() != 2 {
+		t.Errorf("idle: %+v", s)
+	}
+	if pickSlot(nil, nil) != nil {
+		t.Error("no slots")
+	}
+	if _, ok := parseSlots([]byte(`{"status":"idle"}`)); ok {
+		t.Error("an error object taken for slots")
+	}
+}

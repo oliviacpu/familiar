@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oliviacpu/familiar/ai"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/sensors"
 )
@@ -216,6 +217,63 @@ func TestApplyEnv(t *testing.T) {
 	cfg = withDefaults(cfg)
 	if cfg.URL != "http://127.0.0.1:8123" || cfg.WebhookID != "abc" || cfg.BusyCPU != 60 || cfg.IntervalSeconds != defaultInterval {
 		t.Errorf("config: %+v", cfg)
+	}
+}
+
+func TestAIConfig(t *testing.T) {
+	const pw = "fake-pw-not-real"
+	cfg := withDefaults(Config{})
+	if !cfg.aiOn() || !cfg.aiProbe() || cfg.AIPollSeconds != 1 || cfg.validateAI() != nil || cfg.aiConfig().Poll != time.Second {
+		t.Errorf("defaults: %+v", cfg)
+	}
+	env := map[string]string{"FAMILIAR_AI": "false", "FAMILIAR_AI_PROBE": "off", "FAMILIAR_AI_SESSIONS": "1", "FAMILIAR_AI_POLL_SECONDS": "3",
+		"FAMILIAR_AI_DASHBOARD_URL": "http://monochrome:7788/",
+		"FAMILIAR_AI_ENGINES":       " ollama=ollama@http://127.0.0.1:11434 , front=swap@http://127.0.0.1:11435,,"}
+	cfg = Config{}
+	applyEnv(&cfg, func(k string) string { return env[k] })
+	cfg = withDefaults(cfg)
+	want := []ai.EngineConfig{{Name: "ollama", Kind: "ollama", URL: "http://127.0.0.1:11434"}, {Name: "front", Kind: "swap", URL: "http://127.0.0.1:11435"}}
+	if cfg.aiOn() || cfg.aiProbe() || cfg.AISessions == nil || !*cfg.AISessions || cfg.AIPollSeconds != 3 ||
+		cfg.AIDashboardURL != "http://monochrome:7788" || !reflect.DeepEqual(cfg.AIEngines, want) || cfg.validateAI() != nil {
+		t.Errorf("from the environment: %+v", cfg)
+	}
+	ac := cfg.aiConfig()
+	if ac.Probe || ac.Poll != 3*time.Second || len(ac.Engines) != 2 {
+		t.Errorf("ai.Config: %+v", ac)
+	}
+
+	saved, _ := json.Marshal(Config{AIEngines: []ai.EngineConfig{{Name: "mlx", Kind: "swap", URL: "http://127.0.0.1:18441", Context: 65536}}})
+	if !strings.Contains(string(saved), `"ai_engines":[{"name":"mlx","kind":"swap","url":"http://127.0.0.1:18441","context":65536}]`) {
+		t.Errorf("saved: %s", saved)
+	}
+
+	for _, bad := range []string{
+		"x=ollama@http://olivia:" + pw + "@127.0.0.1:11434",
+		"http://olivia:" + pw + "@127.0.0.1:11434",
+		"ollama@http://127.0.0.1:" + pw,
+		"Ollama=ollama@http://127.0.0.1:11434",
+		"a b=ollama@http://127.0.0.1:11434",
+		"x=chat@http://127.0.0.1:11434",
+		"x=router@http://127.0.0.1:11430",
+		"x=ollama@http://127.0.0.1:11434/v1",
+		"x=ollama@http://127.0.0.1:11434/?" + pw,
+		"x=ollama@127.0.0.1:11434",
+		"x=ollama@http://127.0.0.1:11434,x=swap@http://127.0.0.1:11435",
+	} {
+		c := Config{MQTTURL: "tcp://h:1883", DeviceID: "spellbook"}
+		applyEnv(&c, func(k string) string { return map[string]string{"FAMILIAR_AI_ENGINES": bad}[k] })
+		err := c.validate()
+		if err == nil || strings.Contains(err.Error(), pw) {
+			t.Errorf("%s: %v", bad, err)
+		}
+	}
+	for _, bad := range []string{"monochrome:7788", "ftp://monochrome", "http://olivia:" + pw + "@monochrome:7788"} {
+		if err := (Config{AIDashboardURL: bad}).validateAI(); err == nil || strings.Contains(err.Error(), pw) {
+			t.Errorf("dashboard %s: %v", bad, err)
+		}
+	}
+	if err := (Config{AIEngines: []ai.EngineConfig{{Name: "x", Kind: "llama", URL: "http://127.0.0.1:8080", Context: -1}}}).validateAI(); err == nil {
+		t.Error("a negative context was taken")
 	}
 }
 

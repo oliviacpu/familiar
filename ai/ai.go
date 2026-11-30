@@ -1,0 +1,334 @@
+// Package ai reads this machine's local model servers (LocalAI's swap.py
+// fronts, Ollama, llama-server) for Familiar: what's loaded, how full its
+// context is, and how fast it reads and writes.
+//
+// It only ever sends GET requests, for a fixed list of paths per kind of
+// server (client.go), and checks what a server is before asking it anything
+// else (discover.go): on these servers the wrong path loads a model. It reads
+// numbers and names, never prompt or reply text.
+package ai
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net/url"
+	"regexp"
+	"sync"
+	"time"
+)
+
+// EngineConfig is one model server set in Familiar's settings.
+type EngineConfig struct {
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`              // swap, ollama or llama
+	URL     string `json:"url"`               // the server alone: http://127.0.0.1:11434
+	Context int    `json:"context,omitempty"` // its window, for a server that doesn't say
+}
+
+// Config is what the collector needs.
+type Config struct {
+	Engines []EngineConfig
+	Probe   bool          // also look on the known loopback ports
+	Poll    time.Duration // how often a busy engine is sampled; 1 s if unset
+	Logf    func(format string, args ...any)
+}
+
+var engineName = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
+
+// configurable are the kinds that can be set in ai_engines.
+var configurable = map[string]bool{KindSwap: true, KindOllama: true, KindLlama: true}
+
+// CheckEngines checks configured engines: names are unique slugs, kinds are
+// known, and addresses are a server alone, with no user or password. Its
+// errors leave the address out.
+func CheckEngines(es []EngineConfig) error {
+	seen := map[string]bool{}
+	for _, e := range es {
+		if !engineName.MatchString(e.Name) {
+			return fmt.Errorf("ai_engines: name %q may only have a-z, 0-9 and _ (at most 32)", e.Name)
+		}
+		if seen[e.Name] {
+			return fmt.Errorf("ai_engines: %s is named twice", e.Name)
+		}
+		seen[e.Name] = true
+		if !configurable[e.Kind] {
+			return fmt.Errorf("ai_engines %s: kind %q should be swap, ollama or llama", e.Name, e.Kind)
+		}
+		if _, err := checkURL(e.URL); err != nil {
+			return fmt.Errorf("ai_engines %s: url %w", e.Name, err)
+		}
+		if e.Context < 0 {
+			return fmt.Errorf("ai_engines %s: context can't be negative", e.Name)
+		}
+	}
+	return nil
+}
+
+const (
+	idleEvery    = 5 * time.Second
+	reprobeEvery = 60 * time.Second
+	slowEvery    = 60 * time.Second // things that rarely change: versions, model lists, /props
+)
+
+// Collector reads the engines in the background and keeps a snapshot.
+type Collector struct {
+	cfg     Config
+	now     func() time.Time
+	logf    func(string, ...any)
+	poll    time.Duration
+	idle    time.Duration
+	reprobe time.Duration
+
+	mu      sync.Mutex
+	engines []*engine
+	cands   []*candidate
+	views   map[*engine]Engine
+	ready   bool
+}
+
+type candidate struct {
+	cfg    EngineConfig
+	next   time.Time
+	logged bool
+	found  bool
+}
+
+// engine is one server being read, and what's kept between reads. mu makes
+// one read at a time.
+type engine struct {
+	mu       sync.Mutex
+	cfg      EngineConfig
+	cl       *client
+	verified bool
+	logged   bool
+	ids      []string // from /v1/models
+	seenAt   time.Time
+
+	front  frontState
+	ollama ollamaState
+	llama  llamaState
+	sizes  map[string]*int64
+}
+
+// New makes a collector. Engines that fail CheckEngines are left out.
+func New(cfg Config) *Collector {
+	c := &Collector{cfg: cfg, now: time.Now, logf: cfg.Logf, poll: cfg.Poll, idle: idleEvery, reprobe: reprobeEvery,
+		views: map[*engine]Engine{}}
+	if c.logf == nil {
+		c.logf = log.Printf
+	}
+	if c.poll <= 0 {
+		c.poll = time.Second
+	}
+	taken := map[string]bool{}
+	for _, ec := range cfg.Engines {
+		if CheckEngines([]EngineConfig{ec}) != nil || taken[hostPort(ec.URL)] {
+			continue
+		}
+		cl, _ := newClient(ec.Kind, ec.URL)
+		c.engines = append(c.engines, &engine{cfg: ec, cl: cl})
+		taken[hostPort(ec.URL)] = true
+	}
+	if cfg.Probe {
+		for _, ec := range loopback {
+			if !taken[hostPort(ec.URL)] {
+				c.cands = append(c.cands, &candidate{cfg: ec})
+			}
+		}
+	}
+	return c
+}
+
+// Run reads the engines until ctx ends: each on its own schedule, and the
+// loopback ports for engines not yet found every minute. onLive, if given,
+// hears each sample while an engine is busy.
+func (c *Collector) Run(ctx context.Context, onLive func(LiveUpdate)) {
+	var wg sync.WaitGroup
+	start := func(e *engine, d time.Duration) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			t := time.NewTimer(d)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+				}
+				t.Reset(c.refresh(ctx, e, onLive))
+			}
+		}()
+	}
+	for e, d := range c.pass(ctx, onLive) {
+		start(e, d)
+	}
+	t := time.NewTicker(c.reprobe)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		case <-t.C:
+			for _, e := range c.probe(ctx) {
+				start(e, c.refresh(ctx, e, onLive))
+			}
+		}
+	}
+}
+
+// Once reads everything one time and returns the snapshot.
+func (c *Collector) Once(ctx context.Context) Snapshot {
+	c.pass(ctx, nil)
+	return *c.Snapshot()
+}
+
+// pass looks for engines and reads each one once, all at the same time. It
+// returns when each should next be read.
+func (c *Collector) pass(ctx context.Context, onLive func(LiveUpdate)) map[*engine]time.Duration {
+	c.probe(ctx)
+	c.mu.Lock()
+	engines := append([]*engine(nil), c.engines...)
+	c.mu.Unlock()
+	next := make([]time.Duration, len(engines))
+	var wg sync.WaitGroup
+	for i, e := range engines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			next[i] = c.refresh(ctx, e, onLive)
+		}()
+	}
+	wg.Wait()
+	c.mu.Lock()
+	c.ready = true
+	c.mu.Unlock()
+	out := map[*engine]time.Duration{}
+	for i, e := range engines {
+		out[e] = next[i]
+	}
+	return out
+}
+
+// probe tries the loopback candidates that are due, and adds those that turn
+// out to be the kind expected. One that's something else is logged once and
+// asked nothing but /v1/models again.
+func (c *Collector) probe(ctx context.Context) []*engine {
+	var found []*engine
+	for _, cand := range c.cands {
+		if cand.found || c.now().Before(cand.next) {
+			continue
+		}
+		cand.next = c.now().Add(c.reprobe * 9 / 10) // due by the next tick, whatever the timer's jitter
+		cl, err := newClient(cand.cfg.Kind, cand.cfg.URL)
+		if err != nil {
+			continue
+		}
+		v, ids := verify(ctx, cl)
+		switch v {
+		case unreachable:
+			cand.logged = false
+			continue
+		case mismatched:
+			if !cand.logged {
+				c.logf("ai: %s doesn't answer like %s; leaving it alone", cand.cfg.URL, cand.cfg.Kind)
+				cand.logged = true
+			}
+			continue
+		}
+		cand.found = true
+		ec := cand.cfg
+		c.mu.Lock()
+		for _, e := range c.engines {
+			if e.cfg.Name == ec.Name {
+				u, _ := url.Parse(ec.URL)
+				ec.Name += "_" + u.Port()
+				break
+			}
+		}
+		e := &engine{cfg: ec, cl: cl, verified: true, ids: ids}
+		c.engines = append(c.engines, e)
+		c.mu.Unlock()
+		c.logf("ai: found %s (%s) at %s", ec.Name, ec.Kind, ec.URL)
+		found = append(found, e)
+	}
+	return found
+}
+
+var errUnexpected = errors.New("unexpected answer")
+
+// refresh reads one engine and publishes what it found. It returns when the
+// engine should next be read.
+func (c *Collector) refresh(ctx context.Context, e *engine, onLive func(LiveUpdate)) time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := c.now()
+	v := Engine{Name: e.cfg.Name, Kind: e.cfg.Kind, URL: e.cl.url(), State: StateOff}
+	if !e.verified {
+		switch verdict, ids := verify(ctx, e.cl); verdict {
+		case verified:
+			e.verified, e.logged, e.ids = true, false, ids
+		case unreachable:
+			v.Note = "not answering"
+			c.publish(e, v)
+			return c.idle
+		case mismatched:
+			if !e.logged {
+				c.logf("ai: %s (%s) doesn't answer like %s; asking it nothing else", e.cfg.Name, e.cfg.URL, e.cfg.Kind)
+				e.logged = true
+			}
+			v.Note = "doesn't answer like " + e.cfg.Kind
+			c.publish(e, v)
+			return c.idle
+		}
+	}
+	next := c.idle
+	var err error
+	switch e.cfg.Kind {
+	case KindSwap:
+		next, err = c.refreshFront(ctx, e, now, &v, onLive)
+	case KindOllama:
+		err = c.refreshOllama(ctx, e, now, &v)
+	case KindLlama:
+		next, err = c.refreshLlama(ctx, e, now, &v, onLive)
+	}
+	if err != nil {
+		// Down, or something else now: check what it is again before asking anything more.
+		e.verified = false
+		v = Engine{Name: e.cfg.Name, Kind: e.cfg.Kind, URL: e.cl.url(), State: StateOff, Note: "not answering"}
+		next = c.idle
+	} else {
+		e.seenAt = now
+	}
+	if !e.seenAt.IsZero() {
+		t := e.seenAt
+		v.SeenAt = &t
+	}
+	c.publish(e, v)
+	return next
+}
+
+func (c *Collector) publish(e *engine, v Engine) {
+	c.mu.Lock()
+	c.views[e] = v
+	c.mu.Unlock()
+}
+
+// Snapshot is a copy of what was last read, or nil before the first read.
+func (c *Collector) Snapshot() *Snapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.ready {
+		return nil
+	}
+	s := &Snapshot{V: 1, At: c.now(), Engines: []Engine{}}
+	for _, e := range c.engines {
+		if v, ok := c.views[e]; ok {
+			s.Engines = append(s.Engines, v)
+		}
+	}
+	return s
+}

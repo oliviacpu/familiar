@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/oliviacpu/familiar/ai"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/host"
 	"github.com/shirou/gopsutil/v4/sensors"
@@ -48,6 +49,8 @@ func main() {
 		err = cmdTray()
 	case "once":
 		err = cmdOnce()
+	case "ai":
+		err = cmdAI(os.Args[2:])
 	case "temps":
 		err = cmdTemps()
 	case "drives":
@@ -79,6 +82,9 @@ func usage() {
       Report through an MQTT broker instead, with the password from standard input.
       --mqtt-user (default: the device ID, from the name) and --entity-prefix are optional.
   familiar once        Print one reading here. Sends nothing.
+  familiar ai [--watch]
+                       Print what this computer's model servers are doing (--watch: every 2 s).
+                       Reads only; never loads a model.
   familiar drives      Print each drive's health (temperature, wear, errors).
   familiar temps       List every temperature sensor, and which ones count as CPU and GPU.
   familiar run         Keep reporting (what the login item runs).
@@ -247,13 +253,73 @@ func mqttSettings(saved Config, broker, user, name, prefix string, password *str
 func cmdOnce() error {
 	cfg, _ := loadConfig()
 	cfg = withDefaults(cfg)
+	var snap chan ai.Snapshot
+	if cfg.aiOn() {
+		if err := cfg.validateAI(); err != nil {
+			fmt.Fprintln(os.Stderr, "familiar:", err)
+		} else {
+			snap = make(chan ai.Snapshot, 1)
+			go func() { snap <- ai.New(cfg.aiConfig()).Once(context.Background()) }()
+		}
+	}
 	c := newCollector(cfg)
 	c.Read(context.Background())
 	time.Sleep(5 * time.Second)
 	r := c.Read(context.Background())
 	out, _ := json.MarshalIndent(buildSensors(r, nil, cfg), "", "  ")
 	fmt.Println(string(out))
+	if snap != nil {
+		out, _ := json.MarshalIndent(<-snap, "", "  ")
+		fmt.Println(string(out)) // a second JSON document, after the sensors
+	}
 	return nil
+}
+
+// cmdAI prints what this computer's model servers are doing. It doesn't
+// need familiar to be set up, and never reads the MQTT password.
+func cmdAI(args []string) error {
+	fs := flag.NewFlagSet("ai", flag.ContinueOnError)
+	watch := fs.Bool("watch", false, "print it again every 2 seconds")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := readConfigFile()
+	if err != nil {
+		return err
+	}
+	applyEnv(&cfg, os.Getenv)
+	cfg = withDefaults(cfg)
+	if err := cfg.validateAI(); err != nil {
+		return err
+	}
+	if !cfg.aiOn() {
+		fmt.Println(`Model servers aren't read here ("ai": false).`)
+		return nil
+	}
+	c := ai.New(cfg.aiConfig())
+	show := func(s ai.Snapshot) {
+		out, _ := json.MarshalIndent(s, "", "  ")
+		fmt.Println(string(out))
+	}
+	if !*watch {
+		show(c.Once(context.Background()))
+		return nil
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go c.Run(ctx, nil)
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+			if s := c.Snapshot(); s != nil {
+				show(*s)
+			}
+		}
+	}
 }
 
 // cmdDrives prints each physical drive's health, as Home Assistant gets it.
