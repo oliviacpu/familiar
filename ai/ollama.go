@@ -109,7 +109,7 @@ func (c *Collector) refreshOllama(ctx context.Context, e *engine, now time.Time,
 	sort.SliceStable(v.Models, func(i, j int) bool { return v.Models[i].Loaded && !v.Models[j].Loaded })
 
 	v.State = StateUnloaded
-	if len(ps.Models) > 0 {
+	if len(v.Models) > 0 && v.Models[0].Loaded { // loaded ones sort first; /api/ps entries without a name were skipped
 		v.State = StateIdle
 		v.Model = v.Models[0].ID
 		window := v.Models[0].Context

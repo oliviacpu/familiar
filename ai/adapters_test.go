@@ -201,6 +201,21 @@ func TestOllama(t *testing.T) {
 	}
 }
 
+// TestOllamaNamelessModel: an /api/ps entry without a name is skipped, and
+// neither crashes the collector nor makes a model on disk the loaded one.
+func TestOllamaNamelessModel(t *testing.T) {
+	for _, noTags := range []bool{true, false} {
+		clk := newClock()
+		f := newFakeOllama(t)
+		f.nameless, f.noTags = true, noTags
+		c, _ := testCollector(t, clk, []EngineConfig{{Name: "ollama", Kind: KindOllama, URL: f.srv.URL}}, nil)
+		v := engineNamed(t, ptr(c.Once(context.Background())), "ollama")
+		if v.State != StateUnloaded || v.Model != "" || v.Context != nil || slices.ContainsFunc(v.Models, func(m Model) bool { return m.Loaded }) {
+			t.Errorf("no tags %v: %+v", noTags, v)
+		}
+	}
+}
+
 func TestLlamaServer(t *testing.T) {
 	clk := newClock()
 	modelPath := filepath.Join(t.TempDir(), "gemma-4-26B-00001-of-00002.gguf")

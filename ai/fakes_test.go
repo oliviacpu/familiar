@@ -296,10 +296,12 @@ func (f *fakeSwap) forget() {
 type fakeOllama struct {
 	srv *httptest.Server
 
-	mu     sync.Mutex
-	loaded bool
-	bad    []string
-	paths  []string
+	mu       sync.Mutex
+	loaded   bool
+	nameless bool // /api/ps lists a model with no name
+	noTags   bool // /api/tags lists none
+	bad      []string
+	paths    []string
 }
 
 func newFakeOllama(t *testing.T) *fakeOllama {
@@ -327,11 +329,18 @@ func (f *fakeOllama) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/version":
 		reply(w, 200, map[string]any{"version": "0.40.19"})
 	case "/api/tags":
+		if f.noTags {
+			reply(w, 200, map[string]any{"models": []any{}})
+			break
+		}
 		reply(w, 200, map[string]any{"models": []any{
 			map[string]any{"name": "gemma3:4b", "size": 3338801804, "details": map[string]any{"family": "gemma3", "parameter_size": "4.3B", "quantization_level": "Q4_K_M"}},
 			map[string]any{"name": "qwen3:8b", "size": 5225388164, "details": details}}})
 	case "/api/ps":
 		models := []any{}
+		if f.nameless {
+			models = append(models, map[string]any{"model": "qwen3:8b", "size": 6654289920, "context_length": 16384})
+		}
 		if f.loaded {
 			models = append(models, map[string]any{"name": "qwen3:8b", "model": "qwen3:8b", "size": 6654289920, "size_vram": 6654289920,
 				"context_length": 16384, "expires_at": "2026-11-30T12:05:00.000000-06:00", "details": details})
@@ -500,12 +509,13 @@ func (f *fakeHermes) requests() []string {
 type fakeChild struct {
 	srv *httptest.Server
 
-	mu    sync.Mutex
-	slot  map[string]any
-	prom  string
-	bad   []string
-	paths []string
-	keyed int // requests that carried a key
+	mu      sync.Mutex
+	slot    map[string]any
+	prom    string
+	noProps bool // /props answers 503, as a server still loading does
+	bad     []string
+	paths   []string
+	keyed   int // requests that carried a key
 }
 
 func newFakeChild(t *testing.T) *fakeChild {
@@ -537,6 +547,10 @@ func (f *fakeChild) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/props":
+		if f.noProps {
+			reply(w, 503, map[string]any{"error": "loading"})
+			break
+		}
 		reply(w, 200, map[string]any{"default_generation_settings": map[string]any{"n_ctx": 131072}, "total_slots": 1,
 			"model_path": "/models/" + hermesModel + ".gguf", "build_info": "b9990-hermes"})
 	case "/slots":
