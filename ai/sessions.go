@@ -166,7 +166,8 @@ func (r *sessionReader) read(ctx context.Context, now time.Time) *Sessions {
 			return r.claude.read(now, sessionEnv{window: window, origin: origin})
 		}},
 		{HarnessCodexLocal, r.st.codexHome, func() ([]Session, error) {
-			return r.codex.read(now, sessionEnv{origins: readCodexConfig(filepath.Join(r.st.codexHome, "config.toml"))})
+			ss, err := r.codex.read(now, sessionEnv{origins: readCodexConfig(filepath.Join(r.st.codexHome, "config.toml"))})
+			return newestByID(ss), err
 		}},
 	} {
 		if src.store == "" {
