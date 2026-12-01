@@ -176,3 +176,28 @@ func TestMismatchedEngineBacksOff(t *testing.T) {
 		t.Errorf("%+v", v)
 	}
 }
+
+func TestModelID(t *testing.T) {
+	for in, want := range map[string]string{
+		"/Users/someone/models/Qwen3.6-35B-A3B-Q4_K_M.gguf": "Qwen3.6-35B-A3B-Q4_K_M.gguf",
+		"~/models/x.gguf":                 "x.gguf",
+		`C:\llama.cpp\models\gemma.gguf`:  "gemma.gguf",
+		"D:/models/bonsai.gguf":           "bonsai.gguf",
+		`models\x.gguf`:                   "x.gguf",
+		"qwen3:8b":                        "qwen3:8b",
+		"hf.co/unsloth/Qwen3-GGUF:Q4_K_M": "hf.co/unsloth/Qwen3-GGUF:Q4_K_M",
+		"Qwen3.6-35B-A3B":                 "Qwen3.6-35B-A3B",
+		"":                                "",
+	} {
+		if got := modelID(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+	if got := modelID(strings.Repeat("x", 300)); len(got) != 128 {
+		t.Errorf("not clipped: %d", len(got))
+	}
+	l := modelIDs([]byte(`{"data":[{"id":"/Users/someone/models/x.gguf","meta":{"n_ctx_train":262144}}]}`))
+	if len(l.ids) != 1 || l.ids[0] != "x.gguf" || l.train["x.gguf"] != 262144 {
+		t.Errorf("listing: %+v", l)
+	}
+}

@@ -230,10 +230,10 @@ func parseRouterModels(body []byte) ([]routerModel, bool) {
 	}
 	var out []routerModel
 	for _, d := range l.Data {
-		if d.ID == "" {
+		if modelID(d.ID) == "" {
 			continue
 		}
-		m := routerModel{id: d.ID}
+		m := routerModel{id: modelID(d.ID)}
 		if d.Status != nil {
 			m.status = d.Status.Value
 			var args []string
@@ -398,7 +398,11 @@ func (c *Collector) refreshHermes(ctx context.Context, e *engine, now time.Time,
 		}
 		r.props = &p
 	}
-	read := c.readLlama(ctx, h.child, r.props)
+	// /slots and /metrics only once the port's /props read as llama-server's; until then it's as if both failed.
+	read := llamaRead{slotsAt: c.now(), promAt: c.now()}
+	if h.props != nil {
+		read = c.readLlama(ctx, h.child, r.props)
+	}
 	read.props = r.props
 	c.applyLlama(e, v, read, loaded.id)
 	c.count(e, read.promAt, read.prom)

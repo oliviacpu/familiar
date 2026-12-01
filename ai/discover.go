@@ -32,9 +32,37 @@ func init() {
 	}
 }
 
-// isRouterAddr is whether an address is LocalAI's router's, however it
-// spells this machine (localhost, 127.0.0.1, [::1]).
-func isRouterAddr(raw string) bool { return isLoopback(raw) && hostPort(raw) == routerAddr }
+// isRouterAddr is whether an address is LocalAI's router's port on this
+// machine, however it's spelled: localhost, 127.0.0.1, [::1], 0.0.0.0, or a
+// name that resolves to one of them. A name that doesn't resolve counts too,
+// since it might later.
+func isRouterAddr(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	_, port, _ := net.SplitHostPort(hostPort(raw))
+	if _, want, _ := net.SplitHostPort(routerAddr); port != want {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback() || ip.IsUnspecified()
+	}
+	ips, err := net.LookupIP(h)
+	if err != nil || len(ips) == 0 {
+		return true
+	}
+	for _, ip := range ips {
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			return true
+		}
+	}
+	return false
+}
 
 // shapeOf says which kind of server a /v1/models answer came from, by what
 // its entries carry: swap.py marks each `loaded`, a llama.cpp router gives
@@ -98,16 +126,17 @@ func modelIDs(body []byte) listing {
 		return out
 	}
 	for _, d := range l.Data {
-		if d.ID == "" {
+		id := modelID(d.ID)
+		if id == "" {
 			continue
 		}
-		out.ids = append(out.ids, d.ID)
+		out.ids = append(out.ids, id)
 		if d.Meta != nil {
 			if n := intp(d.Meta.NCtxTrain); n != nil && *n > 0 {
 				if out.train == nil {
 					out.train = map[string]int{}
 				}
-				out.train[d.ID] = *n
+				out.train[id] = *n
 			}
 		}
 	}
@@ -211,6 +240,21 @@ func hostPort(raw string) string {
 		}
 	}
 	return net.JoinHostPort(host, port)
+}
+
+// modelID is a model id fit to publish. A llama-server started without
+// --alias names its model by the weights' path (/Users/<account>/…/x.gguf,
+// C:\…\x.gguf), so an id that is a path keeps only its file name. Ollama's
+// names (hf.co/<user>/<repo>:<tag>) aren't paths and stay whole.
+func modelID(s string) string {
+	path := strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~") || strings.Contains(s, `\`) ||
+		(len(s) > 2 && s[1] == ':' && (s[2] == '/' || s[2] == '\\'))
+	if path {
+		if i := strings.LastIndexAny(s, `/\`); i >= 0 {
+			s = s[i+1:]
+		}
+	}
+	return clip(s, 128)
 }
 
 // isLoopback is whether an engine runs on this machine, so the model file its

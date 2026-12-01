@@ -301,7 +301,7 @@ func (r *routed) liveOn(keys map[string]bool) *Live {
 	if q == nil {
 		return nil
 	}
-	cur := Request{Source: SourceRouter, Model: short(deref(q.Model)), Start: msTime(*q.Start, r.off), Effort: finish(deref(q.Effort))}
+	cur := Request{Source: SourceRouter, Model: modelID(short(deref(q.Model))), Start: msTime(*q.Start, r.off), Effort: finish(deref(q.Effort))}
 	l := &Live{Phase: PhasePrefill, Current: &cur, Note: "from the router"}
 	if q.First != nil {
 		l.Phase = PhaseDecode
@@ -335,7 +335,7 @@ func (r *routed) requests(keys map[string]bool, timed bool) []Request {
 
 func (r *routed) request(q routerCall) Request {
 	end := msTime(*q.End, r.off)
-	out := Request{Source: SourceRouter, Model: short(deref(q.Model)), Start: msTime(*q.Start, r.off), End: &end,
+	out := Request{Source: SourceRouter, Model: modelID(short(deref(q.Model))), Start: msTime(*q.Start, r.off), End: &end,
 		Finish: finish(deref(q.Finish)), Effort: finish(deref(q.Effort)),
 		key: "router|" + strconv.FormatInt(q.id(), 10) + "|" + strconv.FormatFloat(*q.Start, 'f', -1, 64)}
 	if q.First != nil && *q.First >= *q.Start {

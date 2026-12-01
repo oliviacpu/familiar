@@ -261,15 +261,18 @@ func TestKeyFile(t *testing.T) {
 // not Hermes's server, and not the server Hermes's /models says its model
 // runs in. Each is left alone, and why is logged.
 func TestNothingElseGoesToTheRoutersAddress(t *testing.T) {
-	for _, u := range []string{"http://127.0.0.1:11430", "http://localhost:11430", "http://[::1]:11430", "https://127.0.0.1:11430/"} {
+	for _, u := range []string{"http://127.0.0.1:11430", "http://localhost:11430", "http://[::1]:11430", "https://127.0.0.1:11430/",
+		"http://0.0.0.0:11430", "http://[::]:11430", "http://localhost.:11430", "http://LOCALHOST:11430", "http://127.0.0.2:11430"} {
 		for _, kind := range []string{KindSwap, KindOllama, KindLlama} {
 			if err := CheckEngines([]EngineConfig{{Name: "mine", Kind: kind, URL: u}}); err == nil || !strings.Contains(err.Error(), "router") {
 				t.Errorf("%s at %s: %v", kind, u, err)
 			}
 		}
 	}
-	if err := CheckEngines([]EngineConfig{{Name: "mine", Kind: KindLlama, URL: "http://127.0.0.1:11431"}}); err != nil {
-		t.Errorf("the next port: %v", err)
+	for _, u := range []string{"http://127.0.0.1:11431", "http://192.168.1.32:11430", "http://0.0.0.0:11434"} {
+		if err := CheckEngines([]EngineConfig{{Name: "mine", Kind: KindLlama, URL: u}}); err != nil {
+			t.Errorf("%s: %v", u, err)
+		}
 	}
 	p := filepath.Join(t.TempDir(), "server.json")
 	os.WriteFile(p, []byte(`{"base_url":"http://localhost:11430/v1","api_key":"`+fakeKey+`"}`), 0o600)
@@ -319,5 +322,38 @@ func TestNothingElseGoesToTheRoutersAddress(t *testing.T) {
 	defer r.mu.Unlock()
 	if len(r.paths) != 0 {
 		t.Errorf("the router was asked %v", r.paths)
+	}
+}
+
+// TestHermesChildPropsFirst: the loaded model's server is asked for /slots and
+// /metrics only once its /props has read as llama-server's.
+func TestHermesChildPropsFirst(t *testing.T) {
+	clk := newClock()
+	ctx := context.Background()
+	c, h, child, _ := hermesCollector(t, clk)
+	child.mu.Lock()
+	child.noProps = true
+	child.mu.Unlock()
+	h.set(func(f *fakeHermes) { f.state = "loaded" })
+	for range 3 {
+		c.pass(ctx, nil)
+		clk.add(slowEvery)
+	}
+	child.mu.Lock()
+	asked := slices.Clone(child.paths)
+	child.noProps = false
+	child.paths = nil
+	child.mu.Unlock()
+	if len(asked) == 0 || slices.ContainsFunc(asked, func(p string) bool { return p != "/props" }) {
+		t.Errorf("before /props answered: %v", asked)
+	}
+	for range 2 {
+		c.pass(ctx, nil)
+		clk.add(slowEvery)
+	}
+	child.mu.Lock()
+	defer child.mu.Unlock()
+	if !slices.Contains(child.paths, "/slots") || !slices.Contains(child.paths, "/metrics") {
+		t.Errorf("after: %v", child.paths)
 	}
 }
