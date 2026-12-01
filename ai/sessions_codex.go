@@ -37,7 +37,7 @@ type codexConv struct {
 	turnCalls                            int        // calls before the current turn
 	sum                                  codexUsage // over the calls counted, each call's own usage added up
 	last                                 *codexUsage
-	lastTotal                            int64 // Codex's total_tokens as of the last count read: a count that repeats it is no new call
+	lastTotal, lastLast                  int64 // Codex's total_tokens and last_token_usage's, as of the last count read
 	callStart, callEnd, turnStart        time.Time
 	failed                               bool // the latest turn failed after one of its calls
 	full                                 bool // the server said the context was full, since the last call
@@ -192,23 +192,33 @@ func (c *codexConv) count(info *codexInfo, ts time.Time) {
 	if t == nil {
 		return
 	}
-	if t.Input == 0 && t.Output == 0 && t.Total > 0 && (l == nil || (l.Input == 0 && l.Output == 0)) {
-		// The server said the context was full: Codex sets its total to the window, every count but the total at 0.
-		c.full, c.lastTotal = true, t.Total
-		return
+	lt := int64(0)
+	if l != nil {
+		lt = l.Total
 	}
-	if t.Total == c.lastTotal {
-		if l != nil && l.Total > 0 && c.last != nil && l.Total != c.last.Total {
-			n := int(l.Total)
-			c.estimate = &n
+	switch {
+	case t.Total == c.lastTotal && lt == c.lastLast:
+		return // the same count again
+	case t.Total == c.lastTotal:
+		// The same total with a new last count: Codex's estimate of the context, after a compaction.
+		c.lastLast = lt
+		if lt > 0 {
+			n := int(lt)
+			c.estimate, c.full = &n, false
 			if c.compactedLast && c.compacted != nil {
-				c.compacted.Post = &n
+				cc := *c.compacted // a copy: the one published before is never changed
+				cc.Post = &n
+				c.compacted = &cc
 			}
 		}
 		return
+	case t.Input == 0 && t.Output == 0 && t.Total > 0 && (l == nil || (l.Input == 0 && l.Output == 0)):
+		// The server said the context was full: Codex sets its total to the window, every count but the total at 0.
+		c.full, c.lastTotal, c.lastLast = true, t.Total, lt
+		return
 	}
 	c.calls++
-	c.lastTotal = t.Total
+	c.lastTotal, c.lastLast = t.Total, lt
 	if l != nil {
 		c.sum.add(*l)
 		u := *l
@@ -228,7 +238,11 @@ func (c *codexConv) count(info *codexInfo, ts time.Time) {
 func (c *codexConv) session(env sessionEnv, mtime time.Time) (Session, bool) {
 	s := Session{Harness: HarnessCodexLocal, ID: c.id, Parent: c.parent, Subagent: c.parent != "", Model: c.model,
 		Origin: env.origins[c.provider], Project: c.project, Started: timep(c.started), Updated: c.updated,
-		Turns: c.turns, Calls: c.calls, Compactions: c.compactions, Compacted: c.compacted}
+		Turns: c.turns, Calls: c.calls, Compactions: c.compactions}
+	if c.compacted != nil {
+		cc := *c.compacted
+		s.Compacted = &cc
+	}
 	if s.Updated.IsZero() {
 		if c.calls == 0 && c.compactions == 0 {
 			return s, false // nothing of a conversation yet
