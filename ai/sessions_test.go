@@ -337,7 +337,7 @@ func TestClaudeTail(t *testing.T) {
 	window := ptr(65536)
 	read := func() Session {
 		t.Helper()
-		ss, err := tail.read(now, window, "127.0.0.1:11430")
+		ss, err := tail.read(now, sessionEnv{window: window, origin: "127.0.0.1:11430"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -393,7 +393,7 @@ func TestClaudeTail(t *testing.T) {
 	// A subagent's own file is a session of its own, under its conversation.
 	sub := &claudeLog{t: t, path: filepath.Join(proj, "s1", "subagents", "agent-a1b2.jsonl"), at: now.Add(-3 * time.Minute)}
 	sub.append(sub.reply("msg_s1", "end_turn", 5000, 0, 0, 100, true))
-	ss, _ := tail.read(now, window, "")
+	ss, _ := tail.read(now, sessionEnv{window: window})
 	a := onlySession(t, ss, "agent-a1b2")
 	if !a.Subagent || a.Parent != "s1" || a.Calls != 1 || *a.Context.Used != 5000 || a.Project != "" {
 		t.Errorf("subagent: %+v", a)
@@ -437,12 +437,12 @@ func TestClaudeTail(t *testing.T) {
 	if err := os.Remove(sub.path); err != nil {
 		t.Fatal(err)
 	}
-	ss, _ = tail.read(now, window, "")
+	ss, _ = tail.read(now, sessionEnv{window: window})
 	if len(ss) != 1 || ss[0].ID != "s1" || tail.files[old] != nil {
 		t.Errorf("old and gone files: %+v", ss)
 	}
 	noSentinel(t, "claude-local's sessions", ss)
-	noSentinel(t, "the tail's state", fmt.Sprintf("%+v", *tail.files[l.path].conv))
+	noSentinel(t, "the tail's state", fmt.Sprintf("%+v", tail.files[l.path].conv))
 }
 
 // claude-local run from the home folder is published as "~": the home
@@ -468,7 +468,7 @@ func TestClaudeLocalFromTheHomeFolder(t *testing.T) {
 	} {
 		l := &claudeLog{t: t, path: filepath.Join(proj, id+".jsonl"), at: now.Add(-time.Minute), cwd: c.cwd}
 		l.append(l.user() + l.reply("msg_"+id, "end_turn", 10, 0, 0, 1, false))
-		ss, err := tail.read(now, nil, "")
+		ss, err := tail.read(now, sessionEnv{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -519,6 +519,7 @@ func fakeStores(t *testing.T) (sessionStores, *sessionReader, *[]string) {
 		openCodeDB:     filepath.Join(dir, "opencode.db"),
 		claudeProjects: filepath.Join(dir, "projects"),
 		claudeSettings: filepath.Join(dir, "settings.json"),
+		codexHome:      filepath.Join(dir, "codex-local"),
 	}
 	var mu sync.Mutex
 	logs := []string{}
@@ -609,6 +610,13 @@ func TestSessions(t *testing.T) {
 	}
 	if s = r.read(context.Background(), now); len(s.Harnesses) != 3 || s.Harnesses[2].Name != HarnessClaudeLocal || s.Harnesses[2].Recent != 0 {
 		t.Errorf("claude-local: %+v", s.Harnesses)
+	}
+	// And codex-local's home, with no conversation yet.
+	if err := os.MkdirAll(st.codexHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if s = r.read(context.Background(), now); len(s.Harnesses) != 4 || s.Harnesses[3].Name != HarnessCodexLocal || s.Harnesses[3].Recent != 0 || s.Harnesses[3].Error != "" {
+		t.Errorf("codex-local: %+v", s.Harnesses)
 	}
 	if want := []string{"state.db", "state.db", "opencode.db"}; !reflect.DeepEqual(calls[:3], want) {
 		t.Errorf("queries: %v", calls)
