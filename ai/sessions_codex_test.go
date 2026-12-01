@@ -325,3 +325,31 @@ base_url = "http://127.0.0.1:9/v1"
 		t.Errorf("%v, want %v", got, want)
 	}
 }
+
+// TestCodexEstimateLater: an estimate that comes on a later read changes the
+// next session read, never one already published; and one that follows a
+// full context replaces it.
+func TestCodexEstimateLater(t *testing.T) {
+	const id = "019adf3e-aaaa-7000-8000-00000000000a"
+	l, tail, now := codexFile(t, "rollout-2026-12-01T17-00-00-"+id+".jsonl")
+	l.add("session_meta", map[string]any{"id": id})
+	l.add("event_msg", tokenCount(usage(60000, 50000, 500, 0), usage(60000, 50000, 500, 0)))
+	full := map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 65536}
+	l.add("event_msg", tokenCount(full, map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 5036}))
+	l.add("event_msg", tokenCount(full, map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 5036})) // again
+	l.add("compacted", map[string]any{"message": sentinel})
+	ss, _ := tail.read(now, sessionEnv{})
+	first := onlySession(t, ss, id)
+	if first.Compacted == nil || first.Compacted.Post != nil || *first.Context.Used != 65536 {
+		t.Fatalf("before the estimate: %+v %+v", first.Compacted, first.Context)
+	}
+	l.add("event_msg", tokenCount(full, map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 8000}))
+	ss, _ = tail.read(now, sessionEnv{})
+	s := onlySession(t, ss, id)
+	if s.Calls != 1 || s.Compacted.Post == nil || *s.Compacted.Post != 8000 || *s.Context.Used != 8000 {
+		t.Errorf("after: calls %d %+v %+v", s.Calls, s.Compacted, s.Context)
+	}
+	if first.Compacted.Post != nil {
+		t.Errorf("the session published before changed: %+v", first.Compacted)
+	}
+}
