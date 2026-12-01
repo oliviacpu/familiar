@@ -129,16 +129,21 @@ func (b *fakeBroker) serve(conn net.Conn) {
 			qos, retain := flags>>1&3, flags&1 == 1
 			n := int(binary.BigEndian.Uint16(body))
 			topic, rest := string(body[2:2+n]), body[2+n:]
+			var id []byte
+			if qos > 0 {
+				id, rest = rest[:2], rest[2:]
+			}
+			// Recorded before the PUBACK, so a publish that has returned is
+			// always in messages().
+			b.route(brokerMsg{Topic: topic, Payload: string(rest), QoS: qos, Retained: retain})
 			if qos > 0 {
 				b.mu.Lock()
 				silent := b.silent || (b.slowAI != "" && strings.HasPrefix(topic, b.slowAI))
 				b.mu.Unlock()
 				if !silent {
-					c.write(0x40, rest[:2]) // PUBACK
+					c.write(0x40, id) // PUBACK
 				}
-				rest = rest[2:]
 			}
-			b.route(brokerMsg{Topic: topic, Payload: string(rest), QoS: qos, Retained: retain})
 		case 8: // SUBSCRIBE
 			id, rest := body[:2], body[2:]
 			var filters []string
