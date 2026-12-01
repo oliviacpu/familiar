@@ -316,7 +316,7 @@ func routerSensors(r ai.Router) []Sensor {
 }
 
 // aiHarnessName is what Home Assistant calls each agent harness.
-var aiHarnessName = map[string]string{ai.HarnessHermes: "Hermes", ai.HarnessOpenCode: "OpenCode", ai.HarnessClaudeLocal: "claude-local"}
+var aiHarnessName = map[string]string{ai.HarnessHermes: "Hermes", ai.HarnessOpenCode: "OpenCode", ai.HarnessClaudeLocal: "claude-local", ai.HarnessCodexLocal: "codex-local"}
 
 // harnessSensors are the agent harnesses' (package ai, sessions.go): a fixed
 // three per harness whose store is on this computer, ai_harness_<name>, on

@@ -25,16 +25,34 @@ const (
 	maxJSONLine = 16 << 20 // a longer line (a huge tool result) is skipped
 )
 
-type claudeTail struct {
+// jsonlTail follows a harness's conversation files (claude-local's here,
+// codex-local's in sessions_codex.go): those under root matching globs,
+// changed in the last 12 hours, each read from where the last read stopped.
+type jsonlTail struct {
 	root    string
+	globs   []string
+	newConv func(root, path string) jsonlConv
 	maxLine int
 	files   map[string]*tailFile
+}
+
+// jsonlConv is what's been read of one conversation's file.
+type jsonlConv interface {
+	add(line []byte)
+	session(env sessionEnv, mtime time.Time) (Session, bool)
+}
+
+// sessionEnv is what a harness's settings say of its conversations.
+type sessionEnv struct {
+	window  *int
+	origin  string            // host:port of the server every conversation's calls go to
+	origins map[string]string // or by provider name (codex-local's model_providers)
 }
 
 type tailFile struct {
 	info   os.FileInfo
 	offset int64 // where the next line starts
-	conv   *claudeConv
+	conv   jsonlConv
 }
 
 // claudeConv is what's been read of one file.
@@ -107,21 +125,25 @@ func (c *claudeCompact) UnmarshalJSON(b []byte) error {
 	return json.Unmarshal(b, (*plain)(c))
 }
 
-func newClaudeTail(root string) *claudeTail {
-	return &claudeTail{root: root, maxLine: maxJSONLine, files: map[string]*tailFile{}}
+func newClaudeTail(root string) *jsonlTail {
+	return &jsonlTail{root: root, globs: []string{"*/*.jsonl", "*/*/subagents/*.jsonl"},
+		newConv: func(root, path string) jsonlConv { return newClaudeConv(root, path) }, maxLine: maxJSONLine, files: map[string]*tailFile{}}
 }
 
 // read reads what's been added to each file since the last read, and returns
 // every conversation followed.
-func (t *claudeTail) read(now time.Time, window *int, origin string) ([]Session, error) {
+func (t *jsonlTail) read(now time.Time, env sessionEnv) ([]Session, error) {
 	if t.root == "" {
 		return nil, nil
 	}
-	main, _ := filepath.Glob(filepath.Join(t.root, "*", "*.jsonl"))
-	subs, _ := filepath.Glob(filepath.Join(t.root, "*", "*", "subagents", "*.jsonl"))
+	var paths []string
+	for _, g := range t.globs {
+		m, _ := filepath.Glob(filepath.Join(t.root, filepath.FromSlash(g)))
+		paths = append(paths, m...)
+	}
 	seen := map[string]bool{}
 	var firstErr error
-	for _, p := range append(main, subs...) {
+	for _, p := range paths {
 		info, err := os.Lstat(p)
 		if err != nil || !info.Mode().IsRegular() {
 			continue
@@ -131,7 +153,7 @@ func (t *claudeTail) read(now time.Time, window *int, origin string) ([]Session,
 			if now.Sub(info.ModTime()) > tailWithin {
 				continue
 			}
-			tf = &tailFile{conv: newClaudeConv(t.root, p)}
+			tf = &tailFile{conv: t.newConv(t.root, p)}
 			t.files[p] = tf
 		}
 		if now.Sub(info.ModTime()) > sessionsWithin {
@@ -140,7 +162,7 @@ func (t *claudeTail) read(now time.Time, window *int, origin string) ([]Session,
 		seen[p] = true
 		if tf.info != nil && (!os.SameFile(tf.info, info) || info.Size() < tf.offset) {
 			// Another file in its place, or cut short: read it again from the start.
-			*tf = tailFile{conv: newClaudeConv(t.root, p)}
+			*tf = tailFile{conv: t.newConv(t.root, p)}
 		}
 		tf.info = info
 		if info.Size() > tf.offset {
@@ -155,7 +177,7 @@ func (t *claudeTail) read(now time.Time, window *int, origin string) ([]Session,
 			delete(t.files, p)
 			continue
 		}
-		if s, ok := tf.conv.session(window, origin, tf.info.ModTime()); ok {
+		if s, ok := tf.conv.session(env, tf.info.ModTime()); ok {
 			out = append(out, s)
 		}
 	}
@@ -164,7 +186,7 @@ func (t *claudeTail) read(now time.Time, window *int, origin string) ([]Session,
 
 // readFile reads the complete lines after tf.offset. A line still being
 // written is left for the next read.
-func (t *claudeTail) readFile(path string, tf *tailFile) error {
+func (t *jsonlTail) readFile(path string, tf *tailFile) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -286,9 +308,9 @@ func (c *claudeConv) add(line []byte) {
 
 // session is the conversation so far. Its context is its last call's prompt,
 // or what a compaction since left of it.
-func (c *claudeConv) session(window *int, origin string, mtime time.Time) (Session, bool) {
+func (c *claudeConv) session(env sessionEnv, mtime time.Time) (Session, bool) {
 	s := Session{Harness: HarnessClaudeLocal, ID: c.id, Parent: c.parent, Subagent: c.subagent, Project: c.project,
-		Origin: origin, Started: timep(c.started), Updated: c.updated, Compactions: c.compactions, Compacted: c.compacted}
+		Origin: env.origin, Started: timep(c.started), Updated: c.updated, Compactions: c.compactions, Compacted: c.compacted}
 	if s.Updated.IsZero() {
 		if len(c.calls) == 0 && c.compactions == 0 {
 			return s, false // nothing of a conversation yet
@@ -316,7 +338,7 @@ func (c *claudeConv) session(window *int, origin string, mtime time.Time) (Sessi
 		post := *c.compacted.Post
 		used = &post
 	}
-	s.Context = contextOf(window, used)
+	s.Context = contextOf(env.window, used)
 	return s, true
 }
 

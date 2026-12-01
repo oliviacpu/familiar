@@ -1,7 +1,7 @@
 package ai
 
-// Conversations: what the agent harnesses on this computer (Hermes, OpenCode
-// and claude-local) have been doing, read from their own stores every 15
+// Conversations: what the agent harnesses on this computer (Hermes, OpenCode,
+// claude-local and codex-local) have been doing, read from their own stores every 15
 // seconds: sessions, token totals, how full each one's context is, and its
 // last model call. Numbers, ids and names only: no prompt or reply text, and
 // no titles, which are written from prompts.
@@ -9,8 +9,9 @@ package ai
 // The SQLite stores are read with the sqlite3 program, read-only, with fixed
 // SELECTs that return numbers, ids, model names, the server's address and the
 // project folder's name: message text never leaves SQLite. claude-local's
-// JSON lines are decoded into a struct with only the fields used
-// (sessions_claude.go), so the text on them is skipped, never kept.
+// and codex-local's JSON lines are decoded into structs with only the fields
+// used (sessions_claude.go, sessions_codex.go), so the text on them is
+// skipped, never kept.
 
 import (
 	"bytes"
@@ -35,6 +36,7 @@ const (
 	HarnessHermes      = "hermes"
 	HarnessOpenCode    = "opencode"
 	HarnessClaudeLocal = "claude_local"
+	HarnessCodexLocal  = "codex_local"
 )
 
 const (
@@ -127,21 +129,23 @@ type sessionStores struct {
 	openCodeConfig string // ~/.config/opencode/opencode.json
 	claudeProjects string // ~/.claude-local/projects
 	claudeSettings string // ~/.claude-local/settings.json
+	codexHome      string // ~/.codex-local: sessions/ and config.toml
 }
 
 // sessionReader reads the stores. mu makes one read at a time: the claude-local
-// tail keeps where it got to in each file.
+// and codex-local tails keep where they got to in each file.
 type sessionReader struct {
 	mu     sync.Mutex
 	st     sessionStores
 	query  func(ctx context.Context, db, sql string) ([]byte, error)
 	logf   func(string, ...any)
 	logged map[string]string // per harness, the error last logged
-	claude *claudeTail
+	claude *jsonlTail
+	codex  *jsonlTail
 }
 
 func newSessionReader(st sessionStores, logf func(string, ...any)) *sessionReader {
-	r := &sessionReader{st: st, logf: logf, logged: map[string]string{}, claude: newClaudeTail(st.claudeProjects)}
+	r := &sessionReader{st: st, logf: logf, logged: map[string]string{}, claude: newClaudeTail(st.claudeProjects), codex: newCodexTail(st.codexHome)}
 	r.query = func(ctx context.Context, db, sql string) ([]byte, error) { return querySQLite(ctx, st.sqlite, db, sql) }
 	return r
 }
@@ -159,7 +163,10 @@ func (r *sessionReader) read(ctx context.Context, now time.Time) *Sessions {
 		{HarnessOpenCode, r.st.openCodeDB, func() ([]Session, error) { return r.readOpenCode(ctx, now) }},
 		{HarnessClaudeLocal, r.st.claudeProjects, func() ([]Session, error) {
 			window, origin := readClaudeSettings(r.st.claudeSettings)
-			return r.claude.read(now, window, origin)
+			return r.claude.read(now, sessionEnv{window: window, origin: origin})
+		}},
+		{HarnessCodexLocal, r.st.codexHome, func() ([]Session, error) {
+			return r.codex.read(now, sessionEnv{origins: readCodexConfig(filepath.Join(r.st.codexHome, "config.toml"))})
 		}},
 	} {
 		if src.store == "" {

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 )
 
-// sessionStorePaths is where Hermes, OpenCode and claude-local keep their
+// sessionStorePaths is where Hermes, OpenCode, claude-local and codex-local keep their
 // sessions on a Mac, and macOS's own sqlite3.
 func sessionStorePaths() (sessionStores, bool) {
 	home, err := os.UserHomeDir()
@@ -23,5 +23,6 @@ func sessionStorePaths() (sessionStores, bool) {
 		openCodeConfig: filepath.Join(home, ".config", "opencode", "opencode.json"),
 		claudeProjects: filepath.Join(home, ".claude-local", "projects"),
 		claudeSettings: filepath.Join(home, ".claude-local", "settings.json"),
+		codexHome:      filepath.Join(home, ".codex-local"),
 	}, true
 }
