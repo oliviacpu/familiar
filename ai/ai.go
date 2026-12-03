@@ -10,7 +10,9 @@
 package ai
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -35,6 +37,12 @@ type Config struct {
 	Poll     time.Duration // how often a busy engine is sampled; 1 s if unset
 	Sessions bool          // read the harnesses' conversations (sessions.go; the Mac only)
 	Logf     func(format string, args ...any)
+
+	// OnCalls hears the router's calls when they change (calls.go), and
+	// OnSessions the conversations when they change (runSessions). Both are
+	// called from Run's reads, and should hand the work on rather than wait.
+	OnCalls    func(*Calls)
+	OnSessions func(*Sessions)
 }
 
 var engineName = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
@@ -90,6 +98,8 @@ type Collector struct {
 	reprobe    time.Duration
 	routerIdle time.Duration
 	hermes     *hermesCand
+	sessPace   [2]time.Duration // how often the conversations are read: while one is active, and else
+	sessGap    time.Duration    // OnSessions hears of a change at most this often
 
 	mu        sync.Mutex
 	engines   []*engine // the router too, which the snapshot shows apart
@@ -102,6 +112,10 @@ type Collector struct {
 
 	sess     *sessionReader // nil when the harnesses' conversations aren't read
 	sessions *Sessions      // their last read
+
+	calls     *Calls    // the router's calls, as last read
+	callsSig  string    // what OnCalls last heard, without its time
+	callsSent time.Time // and when
 }
 
 type candidate struct {
@@ -185,7 +199,8 @@ func (c *Collector) newEngine(ec EngineConfig, cl *client) *engine {
 // so is a second engine with a name or address already taken.
 func New(cfg Config) *Collector {
 	c := &Collector{cfg: cfg, now: time.Now, logf: cfg.Logf, poll: cfg.Poll, idle: idleEvery, reprobe: reprobeEvery,
-		routerIdle: routerIdle, views: map[*engine]Engine{}, notRouter: map[string]bool{}}
+		routerIdle: routerIdle, views: map[*engine]Engine{}, notRouter: map[string]bool{},
+		sessPace: [2]time.Duration{sessionsBusy, sessionsEvery}, sessGap: sessionsGap}
 	if c.logf == nil {
 		c.logf = log.Printf
 	}
@@ -265,19 +280,55 @@ func (c *Collector) Run(ctx context.Context, onLive func(LiveUpdate)) {
 	}
 }
 
-// runSessions reads the harnesses' conversations every sessionsEvery until
-// ctx ends.
+// runSessions reads the harnesses' conversations until ctx ends: every 3
+// seconds while any session is active, else every 15 (sessPace). When what
+// it read changed, OnSessions hears it, at most every 2 seconds (sessGap).
 func (c *Collector) runSessions(ctx context.Context) {
-	t := time.NewTicker(sessionsEvery)
+	t := time.NewTimer(0)
 	defer t.Stop()
+	var sent []byte
+	var sentAt time.Time
 	for {
-		c.ReadSessions(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
+		s := c.ReadSessions(ctx)
+		if sig := sessionsSig(s); !bytes.Equal(sig, sent) && c.cfg.OnSessions != nil && time.Since(sentAt) >= c.sessGap {
+			sent, sentAt = sig, time.Now()
+			c.cfg.OnSessions(s)
+		}
+		t.Reset(c.sessionsPace(s))
 	}
+}
+
+// sessionsPace is when the conversations are read next: soon while any is
+// active.
+func (c *Collector) sessionsPace(s *Sessions) time.Duration {
+	if s != nil {
+		for _, x := range s.Sessions {
+			if x.Active {
+				return c.sessPace[0]
+			}
+		}
+	}
+	return c.sessPace[1]
+}
+
+// sessionsSig is what a read of the conversations says, without when it was
+// read, for telling whether anything changed.
+func sessionsSig(s *Sessions) []byte {
+	if s == nil {
+		return nil
+	}
+	x := *s
+	x.At = time.Time{}
+	b, _ := json.Marshal(struct {
+		S Sessions
+		T []Turn
+	}{x, s.Turns})
+	return b
 }
 
 // SessionsOn is whether the harnesses' conversations are read here.

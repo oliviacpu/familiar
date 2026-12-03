@@ -10,9 +10,12 @@ package main
 //	familiar/<device_id>/ai               the model servers' snapshot (package ai)
 //	familiar/<device_id>/ai/live          what they're doing, each second while busy
 //	familiar/<device_id>/ai/sessions      the agent harnesses' conversations (the Mac)
+//	familiar/<device_id>/ai/turns         their own model calls (the Mac)
+//	familiar/<device_id>/ai/calls         the router's calls (the Mac)
 //
 // All but ai/live are retained, so Home Assistant (and ai-dash) have them as
-// soon as they subscribe.
+// soon as they subscribe. A sensor can take its attributes from one of the
+// AI topics (Sensor.AttrTopic) instead of from the state.
 
 import (
 	"bytes"
@@ -406,16 +409,17 @@ type haComponent struct {
 	UniqueID string `json:"unique_id"`
 	// DefaultEntityID is the entity ID Home Assistant gives the sensor when
 	// it's first added. It replaced object_id. Left out, HA picks one.
-	DefaultEntityID    string `json:"default_entity_id,omitempty"`
-	Name               string `json:"name"`
-	DeviceClass        string `json:"device_class,omitempty"`
-	Unit               string `json:"unit_of_measurement,omitempty"`
-	StateClass         string `json:"state_class,omitempty"`
-	EntityCategory     string `json:"entity_category,omitempty"`
-	Icon               string `json:"icon,omitempty"`
-	ValueTemplate      string `json:"value_template"`
-	AttributesTopic    string `json:"json_attributes_topic,omitempty"`
-	AttributesTemplate string `json:"json_attributes_template,omitempty"`
+	DefaultEntityID    string   `json:"default_entity_id,omitempty"`
+	Name               string   `json:"name"`
+	DeviceClass        string   `json:"device_class,omitempty"`
+	Unit               string   `json:"unit_of_measurement,omitempty"`
+	StateClass         string   `json:"state_class,omitempty"`
+	EntityCategory     string   `json:"entity_category,omitempty"`
+	Icon               string   `json:"icon,omitempty"`
+	ValueTemplate      string   `json:"value_template"`
+	AttributesTopic    string   `json:"json_attributes_topic,omitempty"`
+	AttributesTemplate string   `json:"json_attributes_template,omitempty"`
+	Options            []string `json:"options,omitempty"` // an enum's states
 }
 
 type haDiscovery struct {
@@ -460,9 +464,16 @@ func (m *mqtt) discovery() []byte {
 		if e := entityID(d); owner[e] == id {
 			c.DefaultEntityID = e
 		}
-		if d.attrs {
+		if len(d.Options) > 0 {
+			c.DeviceClass, c.Options = "enum", d.Options
+		}
+		switch {
+		case d.attrs:
 			c.AttributesTopic = m.stateTopic
 			c.AttributesTemplate = "{{ value_json.attrs." + id + " | tojson }}"
+		case d.AttrTopic != "":
+			c.AttributesTopic = "familiar/" + m.deviceID + "/" + d.AttrTopic
+			c.AttributesTemplate = d.AttrTemplate
 		}
 		cmps[id] = c
 	}

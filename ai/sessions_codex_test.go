@@ -61,6 +61,11 @@ func TestCodexSessions(t *testing.T) {
 		"base_instructions": map[string]any{"text": sentinel}, "git": map[string]any{"repository_url": sentinel}})
 	l.add("turn_context", map[string]any{"cwd": "/Users/olivia/Source/record-crate", "model": "Qwen3.6-35B-A3B-4bit", "effort": "low"})
 	l.add("event_msg", map[string]any{"type": "task_started", "started_at": turn1, "model_context_window": 65536})
+	l.add("response_item", map[string]any{"type": "message", "role": "user", "content": []any{
+		map[string]any{"type": "input_text", "text": "# AGENTS.md instructions for /Users/olivia/Source/record-crate\n\n" + sentinel},
+		map[string]any{"type": "input_text", "text": "<environment_context>" + sentinel + "</environment_context>"}}})
+	l.add("response_item", map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "Make the\ntests pass"}}})
+	l.add("event_msg", map[string]any{"type": "user_message", "message": sentinel, "images": []any{}})
 	l.add("response_item", map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": sentinel}}})
 	l.add("event_msg", map[string]any{"type": "token_count", "info": nil, "rate_limits": map[string]any{}})
 	l.add("event_msg", tokenCount(usage(1000, 800, 50, 10), usage(1000, 800, 50, 10)))
@@ -87,6 +92,7 @@ func TestCodexSessions(t *testing.T) {
 	s := read()
 	tk := s.Tokens
 	if s.Harness != HarnessCodexLocal || s.Model != "Qwen3.6-35B-A3B-4bit" || s.Origin != "127.0.0.1:11430" || s.Project != "record-crate" ||
+		s.Title != "Make the tests pass" ||
 		s.Turns != 2 || s.Calls != 3 || tk.In != 1000 || tk.Out != 200 || tk.CacheRead != 5000 || tk.CacheWrite != 0 ||
 		tk.Reasoning == nil || *tk.Reasoning != 40 || s.Compactions != 0 {
 		t.Errorf("session: %+v tokens %+v", s, s.Tokens)

@@ -5,10 +5,12 @@ package main
 
 import (
 	"bufio"
+	"encoding/binary"
 	"encoding/csv"
 	"encoding/xml"
 	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -62,24 +64,144 @@ func maxMatching(stats []sensors.TemperatureStat, keys []string) *float64 {
 	return best
 }
 
-// parseNvidiaSMI reads `nvidia-smi --query-gpu=utilization.gpu,temperature.gpu
-// --format=csv,noheader,nounits`. With several GPUs it reports the busiest and hottest.
-func parseNvidiaSMI(out string) (util, temp *float64) {
+// What readGPU asks nvidia-smi for, in the order parseNvidiaSMI and
+// parseNvidiaApps read it.
+const (
+	nvidiaQuery     = "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw"
+	nvidiaAppsQuery = "--query-compute-apps=process_name,used_memory"
+	nvidiaFormat    = "--format=csv,noheader,nounits"
+	maxGPUProcesses = 12
+)
+
+// parseNvidiaSMI reads `nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,
+// memory.used,memory.total,power.draw --format=csv,noheader,nounits`. With
+// several GPUs it reports the busiest and hottest, and their memory and power
+// added up. A field the driver doesn't report ([N/A]) stays nil.
+func parseNvidiaSMI(out string) gpuReading {
+	var g gpuReading
+	add := func(sum *float64, v float64) *float64 {
+		if sum != nil {
+			v += *sum
+		}
+		return &v
+	}
 	sc := bufio.NewScanner(strings.NewReader(out))
 	for sc.Scan() {
 		parts := strings.Split(sc.Text(), ",")
 		if len(parts) < 2 {
 			continue
 		}
-		if u, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64); err == nil && (util == nil || u > *util) {
-			util = &u
+		field := func(i int) (float64, bool) {
+			if i >= len(parts) {
+				return 0, false
+			}
+			v, err := strconv.ParseFloat(strings.TrimSpace(parts[i]), 64)
+			return v, err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) // JSON can't carry those
 		}
-		if t, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err == nil && (temp == nil || t > *temp) {
-			temp = &t
+		if u, ok := field(0); ok && (g.Util == nil || u > *g.Util) {
+			g.Util = &u
+		}
+		if t, ok := field(1); ok && (g.Temp == nil || t > *g.Temp) {
+			g.Temp = &t
+		}
+		if v, ok := field(2); ok {
+			g.MemUsed = add(g.MemUsed, v)
+		}
+		if v, ok := field(3); ok {
+			g.MemTotal = add(g.MemTotal, v)
+		}
+		if v, ok := field(4); ok {
+			g.Power = add(g.Power, v)
 		}
 	}
-	return util, temp
+	return g
 }
+
+// parseNvidiaApps reads `nvidia-smi --query-compute-apps=process_name,used_memory
+// --format=csv,noheader,nounits`: the processes on the GPU, the most memory
+// (MiB) first, at most maxGPUProcesses, each named by its executable's base
+// name only, since a path can name a user. A process counts only when
+// nvidia-smi can both name it and say its memory. Inside a container it often
+// can't name the host's ([Not Found]). On Windows (WDDM) it gives no process
+// any memory ([N/A]) and lists every program with a window, so the 12 would
+// only be the first by name. When there were processes but none counted, the
+// list is nil: unknown, not empty.
+func parseNvidiaApps(out string) []GPUProcess {
+	procs, unknown := []GPUProcess{}, 0
+	for _, line := range strings.Split(out, "\n") {
+		i := strings.LastIndex(line, ",") // the name is first, and may hold a comma
+		if i < 0 {
+			continue
+		}
+		name := processName(line[:i])
+		mib, err := strconv.ParseFloat(strings.TrimSpace(line[i+1:]), 64)
+		if name == "" || err != nil || !(mib >= 0) || math.IsInf(mib, 0) {
+			unknown++
+			continue
+		}
+		procs = append(procs, GPUProcess{Name: name, MemoryMiB: mib})
+	}
+	if len(procs) == 0 && unknown > 0 {
+		return nil
+	}
+	sort.SliceStable(procs, func(a, b int) bool {
+		if procs[a].MemoryMiB != procs[b].MemoryMiB {
+			return procs[a].MemoryMiB > procs[b].MemoryMiB
+		}
+		return procs[a].Name < procs[b].Name
+	})
+	return procs[:min(len(procs), maxGPUProcesses)]
+}
+
+// processName is the base name of an executable as nvidia-smi gives it (a
+// path on Windows, often on Linux too), or "" when it isn't a name:
+// [Not Found], [N/A], [Insufficient Permissions]. Those are caught before
+// the path is cut, since N/A has a slash in it.
+func processName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "N/A" || (strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) {
+		return ""
+	}
+	return strings.TrimSpace(s[strings.LastIndexAny(s, `/\`)+1:])
+}
+
+// memoryPressure is the Mac's memory pressure (%) from kern.memorystatus_level,
+// the kernel's free-memory percentage (what memory_pressure(1) prints as
+// "System-wide memory free percentage"): 100 minus it, as macmon reports it.
+func memoryPressure(level uint32) *float64 {
+	if level > 100 {
+		return nil
+	}
+	p := 100 - float64(level)
+	return &p
+}
+
+// pressureLevel names kern.memorystatus_vm_pressure_level, the kernel's own
+// verdict, which comes in dispatch's values.
+func pressureLevel(v uint32) string {
+	switch v {
+	case 1: // DISPATCH_MEMORYPRESSURE_NORMAL
+		return "normal"
+	case 2: // DISPATCH_MEMORYPRESSURE_WARN
+		return "warn"
+	case 4: // DISPATCH_MEMORYPRESSURE_CRITICAL
+		return "critical"
+	}
+	return ""
+}
+
+// parseSwapUsage reads the vm.swapusage sysctl, a struct xsw_usage (total,
+// available and used as 64-bit byte counts, then the page size and whether
+// it's encrypted), as swap used in GiB.
+func parseSwapUsage(b []byte) *float64 {
+	if len(b) < 24 {
+		return nil
+	}
+	used := gib(binary.NativeEndian.Uint64(b[16:24]))
+	return &used
+}
+
+func gib(bytes uint64) float64 { return float64(bytes) / (1 << 30) }
 
 // parseTypeperf reads `typeperf "\GPU Engine(*engtype_3D)\Utilization Percentage" -sc 2`,
 // a CSV with one column per engine. The 3D engines' last sample, added up, is the

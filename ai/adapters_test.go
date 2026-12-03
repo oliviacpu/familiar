@@ -327,8 +327,10 @@ func holdsText(t *testing.T, what string, v any, text string) {
 	walk(reflect.ValueOf(v), "")
 }
 
-// llama.cpp's next_token carries the stopping word, and a router call its
-// error's text: only the count and whether there was one are kept.
+// llama.cpp's next_token carries the stopping word: only the count is kept.
+// A router call's error is published (one line of 120 at most, calls.go), and
+// a field that isn't the string expected keeps nothing, but still says there
+// was one.
 func TestRepliesTextIsNotKept(t *testing.T) {
 	const sentinel = "SENTINEL-reply-text"
 	slots, ok := parseSlots([]byte(`[{"id":0,"id_task":3,"is_processing":true,"next_token":[{"has_next_token":true,"n_remain":-1,"n_decoded":7,"stopping_word":"` + sentinel + `"}]},
@@ -339,13 +341,21 @@ func TestRepliesTextIsNotKept(t *testing.T) {
 	holdsText(t, "a slot", slots, sentinel)
 	var a routerAnswer
 	if err := json.Unmarshal([]byte(`{"now":1,"hosts":[],"live":[],"recent":[{"id":1,"start":1,"end":2,"host":"mac","status":200,
-		"error":"`+sentinel+`","fallback":{"from":"`+sentinel+`"}},{"id":2,"start":1,"end":2,"host":"mac","status":200,"error":null,"fallback":null}]}`), &a); err != nil {
+		"error":{"text":"`+sentinel+`"},"fallback":{"from":"`+sentinel+`"},"out":"`+sentinel+`"},
+		{"id":2,"start":1,"end":2,"host":"mac","status":200,"error":null,"fallback":null,"out":{"text":12,"thinking":3}}]}`), &a); err != nil {
 		t.Fatal(err)
 	}
-	if !a.Recent[0].failed() || a.Recent[1].failed() {
+	if !a.Recent[0].failed() || a.Recent[1].failed() || !a.Recent[0].Fallback.set || a.Recent[1].Fallback.set {
 		t.Errorf("failed: %+v", a.Recent)
 	}
 	holdsText(t, "a router call", a, sentinel)
+	r := &routed{}
+	if c, _ := r.call(a.Recent[1]); c.Out == nil || c.Out.Text != 12 || c.Out.Thinking != 3 || c.Error != "" || c.Fallback != "" {
+		t.Errorf("counts: %+v %+v", c, c.Out)
+	}
+	if c, _ := r.call(a.Recent[0]); c.Out != nil || c.Error != "" || c.Fallback != "" {
+		t.Errorf("fields not the shape expected: %+v", c)
+	}
 }
 
 // A split GGUF's parts are found however its folder or name is spelled, and

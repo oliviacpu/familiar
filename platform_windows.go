@@ -58,26 +58,30 @@ func nvidiaSMI() string {
 	return ""
 }
 
-// readGPU uses NVIDIA's tool when there is one (load and temperature), and
-// otherwise Windows' own GPU counters, which give load only.
-func readGPU(ctx context.Context) (util, temp *float64) {
+// readGPU uses NVIDIA's tool when there is one (load, temperature, memory,
+// power and processes), and otherwise Windows' own GPU counters, which give
+// load only.
+func readGPU(ctx context.Context) gpuReading {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if smi := nvidiaSMI(); smi != "" {
-		if out, err := runQuiet(ctx, smi, "--query-gpu=utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"); err == nil {
-			if u, t := parseNvidiaSMI(out); u != nil {
-				return u, t
+		if out, err := runQuiet(ctx, smi, nvidiaQuery, nvidiaFormat); err == nil {
+			if g := parseNvidiaSMI(out); g.Util != nil {
+				g.Processes = readNvidiaApps(ctx, smi)
+				return g
 			}
 		}
 	}
 	out, err := runQuiet(ctx, "typeperf", `\GPU Engine(*engtype_3D)\Utilization Percentage`, "-sc", "2")
 	if err != nil {
-		return nil, nil
+		return gpuReading{}
 	}
-	return parseTypeperf(out), nil
+	return gpuReading{Util: parseTypeperf(out)}
 }
 
 func readBattery(context.Context) (*float64, *bool) { return nil, nil }
+
+func readPressureAndSwap() (*float64, string, *float64) { return nil, "", nil } // macOS only
 
 // What clicking a reading in the tray menu opens. Without one, it's disabled.
 var (

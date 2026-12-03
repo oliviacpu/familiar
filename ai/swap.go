@@ -257,6 +257,7 @@ func (c *Collector) readBackend(ctx context.Context, e *engine, now time.Time, v
 	fs.backendFor = cur
 	v.Backend = fs.backend
 	e.samp.server = map[string]string{BackendPolyStrata: "PolyStrata", BackendLlama: "llama-server", BackendMLX: "the MLX server"}[fs.backend]
+	e.samp.sized = fs.backend != BackendMLX // what the MLX server's n_prompt_tokens means isn't known
 
 	var sl *slot
 	switch fs.backend {
@@ -364,7 +365,7 @@ func frontRequests(sw swapAnswer, off time.Duration) []Request {
 		model := deref(r.Model)
 		q := Request{Source: SourceFront, Model: model, Start: msTime(*r.Start, off), Effort: finish(deref(r.Effort)), Budget: intp(r.Budget),
 			Prompt: intp(r.Prompt), Cached: intp(r.Cached), Output: intp(r.Output), PromptMs: atLeast0(r.PromptMs), DecodeMs: atLeast0(r.DecodeMs),
-			Finish: finish(deref(r.Finish)), Incomplete: r.Complete != nil && !*r.Complete,
+			Finish: finish(deref(r.Finish)), Incomplete: r.Complete != nil && !*r.Complete, Status: notOK(r.Status),
 			key: "front|" + strconv.FormatFloat(*r.Start, 'f', -1, 64) + "|" + model}
 		if r.End != nil {
 			end := msTime(*r.End, off)

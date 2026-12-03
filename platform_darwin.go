@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func attachConsole() {}
@@ -26,15 +28,31 @@ func runQuiet(ctx context.Context, name string, args ...string) (string, error) 
 // readGPU reads the GPU's load from IOKit and its temperature from the SMC's
 // "Tg" sensors (where M3 and M4 keep it). Without those, collect.go falls back
 // to HID sensors named "GPU…" (M1, M2) or the SMC keys gopsutil knows (Intel).
-func readGPU(ctx context.Context) (util, temp *float64) {
+func readGPU(ctx context.Context) gpuReading {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	temp = smcGPUTemp()
-	out, err := runQuiet(ctx, "/usr/sbin/ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator")
-	if err != nil {
-		return nil, temp
+	g := gpuReading{Temp: smcGPUTemp()}
+	if out, err := runQuiet(ctx, "/usr/sbin/ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"); err == nil {
+		g.Util = parseIoregGPU(out)
 	}
-	return parseIoregGPU(out), temp
+	return g
+}
+
+// readPressureAndSwap reads the kernel's memory figures that any user can:
+// pressure from kern.memorystatus_level (memoryPressure), the kernel's verdict
+// from kern.memorystatus_vm_pressure_level, and swap from vm.swapusage. GPU
+// power isn't among them: it needs IOReport, a private framework.
+func readPressureAndSwap() (pressure *float64, level string, swap *float64) {
+	if v, err := unix.SysctlUint32("kern.memorystatus_level"); err == nil {
+		pressure = memoryPressure(v)
+	}
+	if v, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level"); err == nil {
+		level = pressureLevel(v)
+	}
+	if b, err := unix.SysctlRaw("vm.swapusage"); err == nil {
+		swap = parseSwapUsage(b)
+	}
+	return pressure, level, swap
 }
 
 func readCPUTemp(context.Context) *float64 { return nil } // the HID sensors cover it

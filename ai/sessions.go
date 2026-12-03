@@ -1,17 +1,21 @@
 package ai
 
 // Conversations: what the agent harnesses on this computer (Hermes, OpenCode,
-// claude-local and codex-local) have been doing, read from their own stores every 15
-// seconds: sessions, token totals, how full each one's context is, and its
-// last model call. Numbers, ids and names only: no prompt or reply text, and
-// no titles, which are written from prompts.
+// claude-local and codex-local) have been doing, read from their own stores
+// every 3 seconds while one is active and every 15 otherwise: sessions, what
+// each is doing now (status.go), token totals, how full each one's context
+// is, its last model call, and the harnesses' last 80 calls (turns).
+// Numbers, ids and names, and each conversation's title (Olivia's call: they
+// help tell conversations apart), and no other prompt or reply text.
 //
 // The SQLite stores are read with the sqlite3 program, read-only, with fixed
-// SELECTs that return numbers, ids, model names, the server's address and the
-// project folder's name: message text never leaves SQLite. claude-local's
-// and codex-local's JSON lines are decoded into structs with only the fields
-// used (sessions_claude.go, sessions_codex.go), so the text on them is
-// skipped, never kept.
+// SELECTs that return numbers, ids, model names, agent names, the server's
+// address, the project folder's name and the session's title: no other
+// message text leaves SQLite. A store whose files haven't changed since it
+// was last asked isn't asked again (storeQuery). claude-local's and
+// codex-local's JSON lines are decoded into structs with only the fields used
+// (sessions_claude.go, sessions_codex.go), so the text on them is skipped,
+// never kept, but for the first prompt's, the title.
 
 import (
 	"bytes"
@@ -41,11 +45,15 @@ const (
 
 const (
 	sessionsEvery  = 15 * time.Second // how often the stores are read
+	sessionsBusy   = 3 * time.Second  // and while any session is active
+	sessionsGap    = 2 * time.Second  // OnSessions hears of a change at most this often
 	activeWithin   = 15 * time.Minute // a session updated this recently, and not ended, is active
 	sessionsWithin = 24 * time.Hour   // how far back sessions are published
 	maxSessions    = 50
 	sqliteTimeout  = 3 * time.Second
 	maxConfigFile  = 1 << 20
+	storeFresh     = 5 * time.Minute // a store's answers are kept at most this long while its files don't change (storeQuery)
+	storeSettled   = 2 * time.Second // and only once its files have been still this long before they were asked
 )
 
 // Sessions is familiar/<id>/ai/sessions: the conversations this computer's
@@ -55,6 +63,7 @@ type Sessions struct {
 	At        time.Time `json:"at"`
 	Harnesses []Harness `json:"harnesses"` // those whose store is on this computer
 	Sessions  []Session `json:"sessions"`  // updated in the last day, newest first, at most 50
+	Turns     []Turn    `json:"-"`         // the harnesses' last 80 calls, newest first: familiar/<id>/ai/turns (TurnsOf)
 }
 
 // Harness is one harness's conversations, summed up.
@@ -75,6 +84,10 @@ type Session struct {
 	ID          string        `json:"id"`
 	Parent      string        `json:"parent,omitempty"`
 	Subagent    bool          `json:"subagent,omitempty"`
+	Title       string        `json:"title,omitempty"`   // one line, at most 120 characters
+	Agent       string        `json:"agent,omitempty"`   // OpenCode's agent, claude-local's query source, Hermes's source
+	Status      string        `json:"status"`            // generating, waiting, tools, idle or stale (status.go)
+	Since       *time.Time    `json:"since,omitempty"`   // since when
 	Model       string        `json:"model,omitempty"`   // its latest call's
 	Origin      string        `json:"origin,omitempty"`  // host:port of the server its calls go to
 	Project     string        `json:"project,omitempty"` // the folder it runs in, by name
@@ -89,6 +102,8 @@ type Session struct {
 	Compactions int           `json:"compactions"`
 	Compacted   *Compaction   `json:"last_compaction,omitempty"`
 	Last        *Call         `json:"last,omitempty"`
+
+	turns []Turn // its calls, from a conversation file (sessions_claude.go, sessions_codex.go)
 }
 
 // SessionTokens are a session's token counts over all its calls.
@@ -133,19 +148,23 @@ type sessionStores struct {
 }
 
 // sessionReader reads the stores. mu makes one read at a time: the claude-local
-// and codex-local tails keep where they got to in each file.
+// and codex-local tails keep where they got to in each file, and the SQLite
+// stores' last answers are kept while their files don't change.
 type sessionReader struct {
-	mu     sync.Mutex
-	st     sessionStores
-	query  func(ctx context.Context, db, sql string) ([]byte, error)
-	logf   func(string, ...any)
-	logged map[string]string // per harness, the error last logged
-	claude *jsonlTail
-	codex  *jsonlTail
+	mu      sync.Mutex
+	st      sessionStores
+	query   func(ctx context.Context, db, sql string) ([]byte, error)
+	logf    func(string, ...any)
+	logged  map[string]string // per harness, and per harness's turns, the error last logged
+	claude  *jsonlTail
+	codex   *jsonlTail
+	answers map[string]*storeAnswers // by database
+	clock   func() time.Time         // the wall clock, against the files' times
 }
 
 func newSessionReader(st sessionStores, logf func(string, ...any)) *sessionReader {
-	r := &sessionReader{st: st, logf: logf, logged: map[string]string{}, claude: newClaudeTail(st.claudeProjects), codex: newCodexTail(st.codexHome)}
+	r := &sessionReader{st: st, logf: logf, logged: map[string]string{}, claude: newClaudeTail(st.claudeProjects), codex: newCodexTail(st.codexHome),
+		answers: map[string]*storeAnswers{}, clock: time.Now}
 	r.query = func(ctx context.Context, db, sql string) ([]byte, error) { return querySQLite(ctx, st.sqlite, db, sql) }
 	return r
 }
@@ -157,17 +176,18 @@ func (r *sessionReader) read(ctx context.Context, now time.Time) *Sessions {
 	out := &Sessions{V: 1, At: now, Harnesses: []Harness{}, Sessions: []Session{}}
 	for _, src := range []struct {
 		name, store string
-		read        func() ([]Session, error)
+		read        func() ([]Session, []Turn, error)
 	}{
-		{HarnessHermes, r.st.hermesDB, func() ([]Session, error) { return r.readHermes(ctx, now) }},
-		{HarnessOpenCode, r.st.openCodeDB, func() ([]Session, error) { return r.readOpenCode(ctx, now) }},
-		{HarnessClaudeLocal, r.st.claudeProjects, func() ([]Session, error) {
+		{HarnessHermes, r.st.hermesDB, func() ([]Session, []Turn, error) { return r.readHermes(ctx, now) }},
+		{HarnessOpenCode, r.st.openCodeDB, func() ([]Session, []Turn, error) { return r.readOpenCode(ctx, now) }},
+		{HarnessClaudeLocal, r.st.claudeProjects, func() ([]Session, []Turn, error) {
 			window, origin := readClaudeSettings(r.st.claudeSettings)
-			return r.claude.read(now, sessionEnv{window: window, origin: origin})
+			ss, err := r.claude.read(now, sessionEnv{window: window, origin: origin})
+			return ss, nil, err
 		}},
-		{HarnessCodexLocal, r.st.codexHome, func() ([]Session, error) {
+		{HarnessCodexLocal, r.st.codexHome, func() ([]Session, []Turn, error) {
 			ss, err := r.codex.read(now, sessionEnv{origins: readCodexConfig(filepath.Join(r.st.codexHome, "config.toml"))})
-			return newestByID(ss), err
+			return newestByID(ss), nil, err
 		}},
 	} {
 		if src.store == "" {
@@ -176,23 +196,18 @@ func (r *sessionReader) read(ctx context.Context, now time.Time) *Sessions {
 		if _, err := os.Stat(src.store); err != nil {
 			continue // not on this computer
 		}
-		ss, err := src.read()
+		ss, turns, err := src.read()
+		for i := range ss {
+			turns = append(turns, ss[i].turns...)
+			ss[i].turns = nil
+		}
+		out.Turns = append(out.Turns, newestTurns(turns, maxTurns)...)
 		ss = recent(ss, now)
 		h := summarize(src.name, ss)
 		if err != nil {
 			h.Error = err.Error() // published: no paths
-			detail := h.Error
-			var se *sqliteError
-			if errors.As(err, &se) {
-				detail = se.detail // the log on this computer may name them
-			}
-			if r.logged[src.name] != detail {
-				r.logf("ai: %s's sessions: %s", src.name, detail)
-				r.logged[src.name] = detail
-			}
-		} else {
-			delete(r.logged, src.name)
 		}
+		r.logOnce(src.name, "sessions", err)
 		out.Harnesses = append(out.Harnesses, h)
 		out.Sessions = append(out.Sessions, ss...)
 	}
@@ -200,7 +215,109 @@ func (r *sessionReader) read(ctx context.Context, now time.Time) *Sessions {
 	if len(out.Sessions) > maxSessions {
 		out.Sessions = out.Sessions[:maxSessions]
 	}
+	out.Turns = newestTurns(out.Turns, maxTurns)
 	return out
+}
+
+// logOnce logs why a harness's sessions (or its turns: what) couldn't be
+// read, once until that changes; nil clears it. r.mu must be held.
+func (r *sessionReader) logOnce(harness, what string, err error) {
+	key := harness + " " + what
+	if err == nil {
+		delete(r.logged, key)
+		return
+	}
+	detail := err.Error()
+	var se *sqliteError
+	if errors.As(err, &se) {
+		detail = se.detail // the log on this computer may name them
+	}
+	if r.logged[key] != detail {
+		r.logf("ai: %s's %s: %s", harness, what, detail)
+		r.logged[key] = detail
+	}
+}
+
+// turnsError logs why a harness's turns couldn't be read. Its sessions were:
+// the harness isn't marked as unreadable for it, and it has no turns this
+// time.
+func (r *sessionReader) turnsError(harness string, err error) {
+	r.logOnce(harness, "turns", err)
+}
+
+// storeAnswers are a SQLite store's last answers, by query, and what its
+// files looked like just before they were asked (storeSig).
+type storeAnswers struct {
+	sig   storeSig
+	asked time.Time // by the wall clock
+	at    time.Time // the reading's time
+	out   map[string][]byte
+}
+
+// storeSig is a SQLite store's database file and its write-ahead log (-wal),
+// each one's modification time and size: Hermes and OpenCode write either
+// with every change. A file that isn't there is the zero fileSig.
+type storeSig struct{ db, wal fileSig }
+
+type fileSig struct {
+	mod  time.Time
+	size int64
+}
+
+func sigOf(db string) storeSig {
+	file := func(p string) fileSig {
+		st, err := os.Stat(p)
+		if err != nil {
+			return fileSig{}
+		}
+		return fileSig{st.ModTime(), st.Size()}
+	}
+	return storeSig{file(db), file(db + "-wal")}
+}
+
+func (s storeSig) equal(o storeSig) bool {
+	return s.db.mod.Equal(o.db.mod) && s.db.size == o.db.size && s.wal.mod.Equal(o.wal.mod) && s.wal.size == o.wal.size
+}
+
+// newest is when either file last changed.
+func (s storeSig) newest() time.Time {
+	if s.wal.mod.After(s.db.mod) {
+		return s.wal.mod
+	}
+	return s.db.mod
+}
+
+// storeQuery is how a read asks a SQLite store its fixed SELECTs (each under
+// a name): sqlite3 again, unless the store's files have the same times and
+// sizes as when it was last asked, so its answers would be the same. Those
+// are kept at most 5 minutes (storeFresh: the queries' cutoff moves on), and
+// only when the files had been still for 2 seconds before they were asked,
+// since a file system's clock can be too coarse to tell two writes apart
+// (storeSettled). A query that failed is asked again. r.mu must be held.
+func (r *sessionReader) storeQuery(db string, now time.Time) func(ctx context.Context, name, sql string) ([]byte, error) {
+	if r.answers == nil {
+		r.answers = map[string]*storeAnswers{}
+	}
+	clock := r.clock
+	if clock == nil {
+		clock = time.Now
+	}
+	sig := sigOf(db)
+	a := r.answers[db]
+	if a == nil || !a.sig.equal(sig) || a.asked.Sub(sig.newest()) < storeSettled || now.Sub(a.at) >= storeFresh || now.Before(a.at) {
+		a = &storeAnswers{sig: sig, asked: clock(), at: now, out: map[string][]byte{}}
+		r.answers[db] = a
+	}
+	return func(ctx context.Context, name, sql string) ([]byte, error) {
+		if out, ok := a.out[name]; ok {
+			return out, nil
+		}
+		out, err := r.query(ctx, db, sql)
+		if err == nil {
+			a.out[name] = out
+		}
+		return out, err
+	}
 }
 
 // recent keeps the sessions updated in the last day, newest first, and marks
@@ -349,13 +466,16 @@ func rows[T any](name string, out []byte) ([]T, error) {
 // Hermes: ~/.hermes/state.db.
 
 // hermesSQL reads the Hermes sessions updated since a time (Unix seconds,
-// the %d): their own counters; the model and server of their latest main
-// calls (session_model_usage, task ”); the folder's name; how many replies
-// ended a turn and how many compression summaries there are (COUNT only);
-// the last reply's time and finish reason, and when its call was asked; and
+// the %d): their own counters; their title and source (cli, api_server…);
+// the model and server of their latest main calls (session_model_usage,
+// task ”); the folder's name; how many replies ended a turn and how many
+// compression summaries there are (COUNT only); the last reply's time and
+// finish reason, and when its call was asked; the last message's role and
+// time, in time order as ai-dash takes it (a user's or a tool's, in a
+// session not ended, is a call out); and
 // the prompt and reply sizes of the last call (model_config._usage_anchor,
 // what Hermes measures its context from). Subagents are Hermes's delegates.
-const hermesSQL = `SELECT s.id AS id, s.parent_session_id AS parent,
+const hermesSQL = `SELECT s.id AS id, s.parent_session_id AS parent, s.title AS title, s.source AS source,
  (s.source = 'subagent' OR json_extract(CASE WHEN json_valid(s.model_config) THEN s.model_config END, '$._delegate_from') IS NOT NULL) AS subagent,
  COALESCE(u.model, s.model) AS model,
  COALESCE(u.billing_base_url, s.billing_base_url) AS base_url,
@@ -370,17 +490,32 @@ const hermesSQL = `SELECT s.id AS id, s.parent_session_id AS parent,
  (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m._compressed_summary = 1) AS compactions,
  (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id AND m._compressed_summary = 1) AS compacted_at,
  (SELECT p.timestamp FROM messages p WHERE p.session_id = s.id AND p.id < a.id ORDER BY p.id DESC LIMIT 1) AS last_start,
- a.timestamp AS last_end, a.finish_reason AS last_finish
+ a.timestamp AS last_end, a.finish_reason AS last_finish, t.role AS tail_role, t.timestamp AS tail_at
 FROM sessions s
 LEFT JOIN session_model_usage u ON u.rowid = (SELECT x.rowid FROM session_model_usage x
    WHERE x.session_id = s.id AND x.task = '' ORDER BY x.last_seen DESC LIMIT 1)
 LEFT JOIN messages a ON a.id = (SELECT MAX(x.id) FROM messages x WHERE x.session_id = s.id AND x.role = 'assistant')
+LEFT JOIN messages t ON t.id = (SELECT x.id FROM messages x WHERE x.session_id = s.id ORDER BY x.timestamp DESC, x.id DESC LIMIT 1)
 WHERE COALESCE(s.last_activity_at, s.started_at) >= %d
 ORDER BY updated DESC LIMIT 50`
+
+// hermesTurnsSQL reads the last 80 replies of the Hermes sessions updated
+// since a time (Unix seconds, the %d): each one's session, time and finish
+// reason, and the time of the message before it in time order, when its
+// call was asked (the session's start for its first). Hermes records a call
+// when it ends: its first token isn't known.
+const hermesTurnsSQL = `SELECT m.session_id AS session, m.timestamp AS end_at, m.finish_reason AS finish,
+ COALESCE((SELECT p.timestamp FROM messages p WHERE p.session_id = m.session_id
+   AND (p.timestamp < m.timestamp OR (p.timestamp = m.timestamp AND p.id < m.id)) ORDER BY p.timestamp DESC, p.id DESC LIMIT 1), s.started_at) AS start_at
+FROM sessions s JOIN messages m ON m.session_id = s.id
+WHERE COALESCE(s.last_activity_at, s.started_at) >= %d AND m.role = 'assistant'
+ORDER BY m.timestamp DESC, m.id DESC LIMIT 80`
 
 type hermesRow struct {
 	ID          string   `json:"id"`
 	Parent      string   `json:"parent"`
+	Title       string   `json:"title"`
+	Source      string   `json:"source"`
 	Subagent    float64  `json:"subagent"`
 	Model       string   `json:"model"`
 	BaseURL     string   `json:"base_url"`
@@ -402,32 +537,59 @@ type hermesRow struct {
 	LastStart   *float64 `json:"last_start"`
 	LastEnd     *float64 `json:"last_end"`
 	LastFinish  string   `json:"last_finish"`
+	TailRole    string   `json:"tail_role"`
+	TailAt      *float64 `json:"tail_at"`
 }
 
-func (r *sessionReader) readHermes(ctx context.Context, now time.Time) ([]Session, error) {
-	out, err := r.query(ctx, r.st.hermesDB, fmt.Sprintf(hermesSQL, now.Add(-sessionsWithin).Unix()))
+type hermesTurnRow struct {
+	Session string   `json:"session"`
+	Start   *float64 `json:"start_at"`
+	End     *float64 `json:"end_at"`
+	Finish  string   `json:"finish"`
+}
+
+// readHermes reads Hermes's sessions, then its turns. Turns that can't be
+// read are logged, and leave the sessions as read.
+func (r *sessionReader) readHermes(ctx context.Context, now time.Time) ([]Session, []Turn, error) {
+	since := now.Add(-sessionsWithin).Unix()
+	query := r.storeQuery(r.st.hermesDB, now)
+	out, err := query(ctx, "sessions", fmt.Sprintf(hermesSQL, since))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cfg, _ := readSmall(r.st.hermesConfig)
 	cache, _ := readSmall(r.st.hermesWindows)
-	return parseHermes(out, hermesWindows{parseHermesConfig(cfg), parseHermesWindows(cache)})
+	ss, pending, err := parseHermes(out, hermesWindows{parseHermesConfig(cfg), parseHermesWindows(cache)}, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	out, err = query(ctx, "turns", fmt.Sprintf(hermesTurnsSQL, since))
+	var turns []Turn
+	if err == nil {
+		turns, err = parseHermesTurns(out, ss)
+	}
+	r.turnsError(HarnessHermes, err)
+	return ss, append(pending, turns...), nil
 }
 
 // parseHermes turns hermesSQL's rows into sessions, with each one's window
-// from Hermes's settings.
-func parseHermes(out []byte, windows hermesWindows) ([]Session, error) {
+// from Hermes's settings and what it's doing now; and the calls out that
+// Hermes hasn't recorded yet (a session not ended whose last message is a
+// user's or a tool's).
+func parseHermes(out []byte, windows hermesWindows, now time.Time) ([]Session, []Turn, error) {
 	rs, err := rows[hermesRow]("state.db", out)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var ss []Session
+	var pending []Turn
 	for _, r := range rs {
 		updated := unixSecs(r.Updated)
 		if r.ID == "" || updated == nil {
 			continue
 		}
 		s := Session{Harness: HarnessHermes, ID: clip(r.ID, 128), Parent: clip(r.Parent, 128), Subagent: r.Subagent != 0,
+			Title: title(r.Title), Agent: label(r.Source),
 			Model: clip(r.Model, 128), Origin: origin(r.BaseURL), Project: clip(homeAlias(r.Project), 128),
 			Started: unixSecs(r.Started), Updated: *updated, Ended: unixSecs(r.Ended),
 			Turns: int(r.Turns), Calls: int(r.Calls), Compactions: int(r.Compactions),
@@ -440,9 +602,57 @@ func parseHermes(out []byte, windows hermesWindows) ([]Session, error) {
 		if used != nil || r.LastEnd != nil {
 			s.Last = &Call{Start: unixSecs(r.LastStart), End: unixSecs(r.LastEnd), Prompt: used, Output: intp(r.LastOutput), Finish: finish(r.LastFinish)}
 		}
+		base := Turn{Harness: HarnessHermes, Session: s.ID, Model: s.Model, Origin: s.Origin, Agent: s.Agent}
+		var last *Turn
+		switch at := unixSecs(r.TailAt); {
+		case s.Ended != nil:
+		case at != nil && (r.TailRole == "user" || r.TailRole == "tool"):
+			t := pendingAfter(base, *at)
+			pending = append(pending, t)
+			last = &t
+		case r.LastEnd != nil:
+			t := base
+			t.Start, t.End, t.Finish, t.Done = orTime(unixSecs(r.LastStart), orTime(s.Started, time.Time{})), unixSecs(r.LastEnd), finish(r.LastFinish), true
+			last = &t
+		}
+		if s.Ended != nil {
+			s.Status, s.Since = StatusIdle, s.Ended
+		} else {
+			s.setStatus(last, false, now)
+		}
 		ss = append(ss, s)
 	}
-	return ss, nil
+	return ss, pending, nil
+}
+
+// parseHermesTurns turns hermesTurnsSQL's rows into turns, with their
+// session's model, server and source. The last call's sizes, which Hermes
+// keeps, go with the reply that ended it.
+func parseHermesTurns(out []byte, ss []Session) ([]Turn, error) {
+	rs, err := rows[hermesTurnRow]("state.db", out)
+	if err != nil {
+		return nil, err
+	}
+	by := map[string]*Session{}
+	for i := range ss {
+		by[ss[i].ID] = &ss[i]
+	}
+	var ts []Turn
+	for _, r := range rs {
+		start, end := unixSecs(r.Start), unixSecs(r.End)
+		if r.Session == "" || start == nil {
+			continue
+		}
+		t := Turn{Harness: HarnessHermes, Session: clip(r.Session, 128), Start: *start, End: end, Finish: finish(r.Finish), Done: true}
+		if s := by[t.Session]; s != nil {
+			t.Model, t.Origin, t.Agent = s.Model, s.Origin, s.Agent
+			if l := s.Last; l != nil && l.End != nil && end != nil && l.End.Equal(*end) {
+				t.Prompt, t.Output = l.Prompt, l.Output
+			}
+		}
+		ts = append(ts, t)
+	}
+	return ts, nil
 }
 
 // hermesWindows are where Hermes's windows are set: config.yaml, and the
@@ -649,15 +859,19 @@ func hermesWindow(m map[string]int, model, base string) *int {
 // OpenCode: ~/.local/share/opencode/opencode.db.
 
 // openCodeSQL reads the OpenCode sessions updated since a time (Unix
-// milliseconds, the %d): their own token counters; the model, the folder's
+// milliseconds, the %d): their own token counters; their title and agent;
+// when OpenCode last said each was busy and idle; the model, the folder's
 // name; how many calls and how many ended a turn, and how many compactions
-// (COUNT only); and from the last finished call, its token counts, times,
-// model and finish reason. json_extract pulls only those numbers and names
-// out of each message's JSON. Subagents are sessions with a parent.
-const openCodeSQL = `WITH s AS (SELECT id, parent_id, model, directory, time_created, time_updated,
+// (COUNT only); from the last finished call, its token counts, times,
+// model and finish reason; from the newest call, finished or not, its
+// times, finish reason and agent; and the newest part's type, its state
+// (a tool's: completed, error…) and time. json_extract pulls only those
+// numbers and names out of each message's and part's JSON. Subagents are
+// sessions with a parent.
+const openCodeSQL = `WITH s AS (SELECT id, parent_id, title, agent, model, directory, time_created, time_updated, time_busy, time_idle,
    tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write
  FROM session_v2 WHERE time_updated >= %d ORDER BY time_updated DESC LIMIT 50)
-SELECT s.id AS id, s.parent_id AS parent,
+SELECT s.id AS id, s.parent_id AS parent, s.title AS title, s.agent AS agent, s.time_busy AS busy_at, s.time_idle AS idle_at,
  json_extract(CASE WHEN json_valid(s.model) THEN s.model END, '$.id') AS model,
  json_extract(CASE WHEN json_valid(s.model) THEN s.model END, '$.providerID') AS provider,
  replace(s.directory, rtrim(s.directory, replace(s.directory, '/', '')), '') AS project,
@@ -673,16 +887,51 @@ SELECT s.id AS id, s.parent_id AS parent,
  json_extract(l.data, '$.tokens.input') AS last_in, json_extract(l.data, '$.tokens.cache.read') AS last_cache_read,
  json_extract(l.data, '$.tokens.cache.write') AS last_cache_write, json_extract(l.data, '$.tokens.output') AS last_out,
  json_extract(l.data, '$.time.created') AS last_start, json_extract(l.data, '$.time.completed') AS last_end,
- json_extract(l.data, '$.finish') AS last_finish
+ json_extract(l.data, '$.finish') AS last_finish,
+ json_extract(c.data, '$.time.created') AS cur_start, json_extract(c.data, '$.time.firstToken') AS cur_first,
+ json_extract(c.data, '$.time.completed') AS cur_end, json_extract(c.data, '$.finish') AS cur_finish,
+ json_extract(c.data, '$.agent') AS cur_agent,
+ p.type AS part_type, json_extract(CASE WHEN json_valid(p.data) THEN p.data END, '$.state.status') AS part_status,
+ p.time_updated AS part_at
 FROM s LEFT JOIN session_message l ON l.id = (SELECT m.id FROM session_message m
    WHERE m.session_id = s.id AND m.type = 'assistant' AND json_valid(m.data)
    AND json_extract(CASE WHEN json_valid(m.data) THEN m.data END, '$.time.completed') IS NOT NULL
    ORDER BY m.seq DESC LIMIT 1)
+LEFT JOIN session_message c ON c.id = (SELECT m.id FROM session_message m
+   WHERE m.session_id = s.id AND m.type = 'assistant' AND json_valid(m.data) ORDER BY m.seq DESC LIMIT 1)
+LEFT JOIN session_part p ON p.rowid = (SELECT x.rowid FROM session_part x
+   WHERE x.session_id = s.id ORDER BY x.time_updated DESC LIMIT 1)
 ORDER BY s.time_updated DESC`
+
+// openCodeTurnsSQL reads the last 80 calls OpenCode made since a time (Unix
+// milliseconds, the %d): each one's session, times, model, server, agent,
+// finish reason and token counts.
+const openCodeTurnsSQL = `SELECT m.session_id AS session,
+ json_extract(m.data, '$.time.created') AS start, json_extract(m.data, '$.time.firstToken') AS first,
+ json_extract(m.data, '$.time.completed') AS end, json_extract(m.data, '$.model.id') AS model,
+ json_extract(m.data, '$.model.providerID') AS provider, json_extract(m.data, '$.agent') AS agent,
+ json_extract(m.data, '$.finish') AS finish, json_extract(m.data, '$.tokens.input') AS tok_in,
+ json_extract(m.data, '$.tokens.cache.read') AS cache_read, json_extract(m.data, '$.tokens.cache.write') AS cache_write,
+ json_extract(m.data, '$.tokens.output') AS tok_out, json_extract(m.data, '$.tokens.reasoning') AS reasoning
+FROM session_message m
+WHERE m.type = 'assistant' AND m.time_created >= %d AND json_valid(m.data)
+ORDER BY m.time_created DESC, m.seq DESC LIMIT 80`
 
 type openCodeRow struct {
 	ID             string   `json:"id"`
 	Parent         string   `json:"parent"`
+	Title          string   `json:"title"`
+	Agent          string   `json:"agent"`
+	BusyAt         *float64 `json:"busy_at"`
+	IdleAt         *float64 `json:"idle_at"`
+	CurStart       *float64 `json:"cur_start"`
+	CurFirst       *float64 `json:"cur_first"`
+	CurEnd         *float64 `json:"cur_end"`
+	CurFinish      string   `json:"cur_finish"`
+	CurAgent       string   `json:"cur_agent"`
+	PartType       string   `json:"part_type"`
+	PartStatus     string   `json:"part_status"`
+	PartAt         *float64 `json:"part_at"`
 	Model          string   `json:"model"`
 	Provider       string   `json:"provider"`
 	Project        string   `json:"project"`
@@ -708,23 +957,57 @@ type openCodeRow struct {
 	LastFinish     string   `json:"last_finish"`
 }
 
-func (r *sessionReader) readOpenCode(ctx context.Context, now time.Time) ([]Session, error) {
-	out, err := r.query(ctx, r.st.openCodeDB, fmt.Sprintf(openCodeSQL, now.Add(-sessionsWithin).UnixMilli()))
+type openCodeTurnRow struct {
+	Session    string   `json:"session"`
+	Start      *float64 `json:"start"`
+	First      *float64 `json:"first"`
+	End        *float64 `json:"end"`
+	Model      string   `json:"model"`
+	Provider   string   `json:"provider"`
+	Agent      string   `json:"agent"`
+	Finish     string   `json:"finish"`
+	In         *float64 `json:"tok_in"`
+	CacheRead  *float64 `json:"cache_read"`
+	CacheWrite *float64 `json:"cache_write"`
+	Out        *float64 `json:"tok_out"`
+	Reasoning  *float64 `json:"reasoning"`
+}
+
+// readOpenCode reads OpenCode's sessions, then its turns. Turns that can't
+// be read are logged, and leave the sessions as read.
+func (r *sessionReader) readOpenCode(ctx context.Context, now time.Time) ([]Session, []Turn, error) {
+	since := now.Add(-sessionsWithin).UnixMilli()
+	query := r.storeQuery(r.st.openCodeDB, now)
+	out, err := query(ctx, "sessions", fmt.Sprintf(openCodeSQL, since))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	data, _ := readSmall(r.st.openCodeConfig)
-	return parseOpenCode(out, parseOpenCodeConfig(data))
+	providers := parseOpenCodeConfig(data)
+	ss, pending, err := parseOpenCode(out, providers, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	out, err = query(ctx, "turns", fmt.Sprintf(openCodeTurnsSQL, since))
+	var turns []Turn
+	if err == nil {
+		turns, err = parseOpenCodeTurns(out, providers)
+	}
+	r.turnsError(HarnessOpenCode, err)
+	return ss, append(pending, turns...), nil
 }
 
 // parseOpenCode turns openCodeSQL's rows into sessions, with each one's
-// window and server from OpenCode's settings.
-func parseOpenCode(out []byte, providers map[string]openCodeProvider) ([]Session, error) {
+// window and server from OpenCode's settings and what it's doing now; and
+// the calls about to go out that OpenCode hasn't recorded yet: its tools
+// finished, and no newer call yet.
+func parseOpenCode(out []byte, providers map[string]openCodeProvider, now time.Time) ([]Session, []Turn, error) {
 	rs, err := rows[openCodeRow]("opencode.db", out)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var ss []Session
+	var pending []Turn
 	for _, r := range rs {
 		updated := unixMillis(r.Updated)
 		if r.ID == "" || updated == nil {
@@ -736,6 +1019,7 @@ func parseOpenCode(out []byte, providers map[string]openCodeProvider) ([]Session
 		}
 		p := providers[provider]
 		s := Session{Harness: HarnessOpenCode, ID: clip(r.ID, 128), Parent: clip(r.Parent, 128), Subagent: r.Parent != "",
+			Title: title(r.Title), Agent: label(r.Agent),
 			Model: clip(model, 128), Origin: origin(p.baseURL()), Project: clip(homeAlias(r.Project), 128),
 			Started: unixMillis(r.Started), Updated: *updated,
 			Turns: int(r.Turns), Calls: int(r.Calls), Compactions: int(r.Compactions),
@@ -753,9 +1037,63 @@ func parseOpenCode(out []byte, providers map[string]openCodeProvider) ([]Session
 			s.Last = &Call{Start: unixMillis(r.LastStart), End: unixMillis(r.LastEnd), Prompt: used, Cached: intp(r.LastCacheRead),
 				Output: intp(r.LastOut), Finish: finish(r.LastFinish)}
 		}
+		var last *Turn
+		if start := unixMillis(r.CurStart); start != nil {
+			end := unixMillis(r.CurEnd)
+			last = &Turn{Harness: HarnessOpenCode, Session: s.ID, Model: s.Model, Origin: s.Origin, Agent: label(r.CurAgent),
+				Start: *start, First: unixMillis(r.CurFirst), End: end, Finish: finish(r.CurFinish), Done: end != nil}
+			if last.Agent != "" {
+				s.Agent = last.Agent
+			}
+		}
+		busy := r.BusyAt != nil && (r.IdleAt == nil || *r.IdleAt < *r.BusyAt)
+		s.setStatus(last, busy, now)
+		// Its tools finished and no newer call is recorded: the next one is queued or reading.
+		if at := unixMillis(r.PartAt); s.Status == StatusTools && last != nil && at != nil && r.PartType == "tool" &&
+			(r.PartStatus == "completed" || r.PartStatus == "error") {
+			t := pendingAfter(*last, *at)
+			pending = append(pending, t)
+			s.Status, s.Since = StatusWaiting, at
+		}
 		ss = append(ss, s)
 	}
-	return ss, nil
+	return ss, pending, nil
+}
+
+// parseOpenCodeTurns turns openCodeTurnsSQL's rows (newest first) into
+// turns. A call that never finished, with a later one in its session after
+// it, was interrupted.
+func parseOpenCodeTurns(out []byte, providers map[string]openCodeProvider) ([]Turn, error) {
+	rs, err := rows[openCodeTurnRow]("opencode.db", out)
+	if err != nil {
+		return nil, err
+	}
+	var ts []Turn
+	newer := map[string]bool{} // sessions with a later call than the one at hand
+	for _, r := range rs {
+		start := unixMillis(r.Start)
+		if r.Session == "" || start == nil {
+			continue
+		}
+		end := unixMillis(r.End)
+		t := Turn{Harness: HarnessOpenCode, Session: clip(r.Session, 128), Model: clip(r.Model, 128), Origin: origin(providers[r.Provider].baseURL()),
+			Start: *start, First: unixMillis(r.First), End: end, Finish: finish(r.Finish), Done: end != nil, Agent: label(r.Agent)}
+		if r.In != nil || r.CacheRead != nil || r.CacheWrite != nil || r.Out != nil {
+			if prompt := int(val(r.In) + val(r.CacheRead) + val(r.CacheWrite)); t.Done || prompt > 0 {
+				t.Prompt = &prompt
+			}
+			t.Cached = intp(r.CacheRead)
+			if r.Out != nil || r.Reasoning != nil {
+				t.Output = ptr(int(val(r.Out) + val(r.Reasoning)))
+			}
+		}
+		if !t.Done && newer[t.Session] {
+			t.Done, t.Finish = true, "interrupted"
+		}
+		newer[t.Session] = true
+		ts = append(ts, t)
+	}
+	return ts, nil
 }
 
 // openCodeConfig is opencode.json, decoding only each provider's server and

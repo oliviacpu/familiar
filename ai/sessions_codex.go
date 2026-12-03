@@ -16,8 +16,12 @@ import (
 // line Familiar decodes only: the first session_meta's id, parent, working
 // folder and provider (not its instructions), turn_context's model and
 // folder, token_count's usage and window, task_started's time, whether a
-// turn failed (not its message), and compactions. Everything else, the text
-// included, is skipped by the decoder, never kept.
+// turn failed (not its message) or was interrupted (turn_aborted, not its
+// reason), compactions, and the type (and a message's
+// role) of each item the model and its tools wrote, for what it's doing now.
+// Everything else, the text included, is skipped by the decoder, never kept,
+// but for the first user message's text, the conversation's title
+// (codexPrompt).
 
 func newCodexTail(home string) *jsonlTail {
 	root := ""
@@ -45,6 +49,20 @@ type codexConv struct {
 	compactions                          int
 	compacted                            *Compaction
 	compactedLast                        bool // the last compaction came after the last call
+	title                                string
+	recent                               []codexCall // the last 80 calls, oldest first, for its turns
+	// What the turn running is doing: running, and since when its next call
+	// has been out (open), its first output came (first), or its tools run
+	// (tools); when the last turn ended.
+	running                  bool
+	open, first, tools, done time.Time
+}
+
+// codexCall is one call, for its turn.
+type codexCall struct {
+	start, first, end time.Time
+	usage             codexUsage
+	interrupted       bool // the user interrupted its turn while it was out: no count came
 }
 
 // codexLine is all Familiar decodes of a line.
@@ -56,6 +74,7 @@ type codexLine struct {
 
 type codexPayload struct {
 	Type      string          `json:"type"`
+	Role      string          `json:"role"`             // response_item message: user, assistant, developer
 	ID        string          `json:"id"`               // session_meta
 	Parent    string          `json:"parent_thread_id"` // session_meta: a subagent's
 	Cwd       string          `json:"cwd"`              // session_meta, turn_context: only its name is kept
@@ -171,13 +190,81 @@ func (c *codexConv) add(line []byte) {
 		if w := positive(p.Window); w != nil {
 			c.window = w
 		}
+		c.running, c.open, c.first, c.tools = true, c.turnStart, time.Time{}, time.Time{}
 	case l.Type == "event_msg" && p.Type == "task_complete":
 		c.turns++
 		failed := len(p.Error) > 0 && string(p.Error) != "null"
 		c.failed = failed && c.calls > c.turnCalls // a turn that failed before any call (its server down) marks no earlier call
+		c.running, c.done = false, ts
+	case l.Type == "event_msg" && p.Type == "turn_aborted":
+		// The user interrupted the turn (Esc): it ends here, with no
+		// task_complete. A call it had out never finished.
+		if c.running && !c.open.IsZero() && c.tools.IsZero() && !ts.IsZero() {
+			c.keep(codexCall{start: c.open, first: c.first, end: ts, interrupted: true})
+		}
+		c.running, c.done = false, ts
 	case l.Type == "event_msg" && p.Type == "token_count" && p.Info != nil:
 		c.count(p.Info, ts)
+	case l.Type == "event_msg" && p.Type == "user_message":
+		c.prompt(line)
+	case l.Type == "response_item":
+		switch {
+		case p.Type == "message" && p.Role == "user":
+			c.prompt(line)
+		case !c.running || ts.IsZero():
+		case p.Type == "function_call" || p.Type == "custom_tool_call" || p.Type == "local_shell_call":
+			if c.tools.IsZero() {
+				c.tools = ts
+			}
+		case p.Type == "function_call_output" || p.Type == "custom_tool_call_output":
+			c.open, c.first, c.tools = ts, time.Time{}, time.Time{} // its tools are done: the next call goes out
+		case p.Type == "reasoning" || (p.Type == "message" && p.Role == "assistant") || p.Type == "web_search_call":
+			if c.first.IsZero() && c.tools.IsZero() {
+				c.first = ts
+			}
+		}
 	}
+}
+
+// prompt takes a user message's text as the conversation's title, until it
+// has one.
+func (c *codexConv) prompt(line []byte) {
+	if c.title == "" {
+		c.title = title(codexPrompt(line))
+	}
+}
+
+// codexPrompt is the text a user wrote: an event_msg user_message's message,
+// or a user message item's first text that isn't what Codex adds itself
+// (<environment_context>, AGENTS.md's instructions). Only it is decoded.
+func codexPrompt(line []byte) string {
+	var l struct {
+		Payload struct {
+			Message *string `json:"message"`
+			Content []struct {
+				Type string  `json:"type"`
+				Text *string `json:"text"`
+			} `json:"content"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(line, &l) != nil {
+		return ""
+	}
+	texts := []*string{l.Payload.Message}
+	for _, b := range l.Payload.Content {
+		if b.Type == "input_text" {
+			texts = append(texts, b.Text)
+		}
+	}
+	for _, t := range texts {
+		if t == nil {
+			continue
+		}
+		if s := strings.TrimSpace(*t); s != "" && !strings.HasPrefix(s, "<") && !strings.HasPrefix(s, "# AGENTS.md instructions") {
+			return s
+		}
+	}
+	return ""
 }
 
 // count takes a token_count. A new total is a new call, whose own usage is
@@ -229,14 +316,75 @@ func (c *codexConv) count(info *codexInfo, ts time.Time) {
 		c.callStart = c.callEnd
 	}
 	c.callEnd = ts
+	// That call is in, so none is out until a tool's output (or the next turn), but only if the call out is the one
+	// counted: it has written something (c.first) or asked for tools (c.tools). Codex 0.163 writes a call's
+	// token_count after its tools' output, which has already opened the next call; clearing then would show a
+	// running turn as idle.
+	if !c.first.IsZero() || !c.tools.IsZero() {
+		c.open, c.first = time.Time{}, time.Time{}
+	}
 	c.full, c.estimate, c.compactedLast = false, nil, false
+	k := codexCall{start: c.callStart, end: ts}
+	if l != nil {
+		k.usage = *l
+	}
+	c.keep(k)
+}
+
+// keep adds a call to the turns kept, the last 80.
+func (c *codexConv) keep(k codexCall) {
+	if c.recent = append(c.recent, k); len(c.recent) > maxTurns {
+		c.recent = c.recent[1:]
+	}
+}
+
+// turns are the conversation's calls, oldest first, and what it's doing now:
+// while a turn runs, the call out (waiting until the model's first output
+// item, then generating) or its tools; else idle since the turn ended (or
+// was interrupted).
+func (c *codexConv) turnsNow(env sessionEnv) ([]Turn, *Turn) {
+	base := Turn{Harness: HarnessCodexLocal, Session: c.id, Model: c.model, Origin: env.origins[c.provider]}
+	ts := make([]Turn, 0, len(c.recent)+1)
+	for i, k := range c.recent {
+		t := base
+		t.Start, t.End, t.Done = k.start, timep(k.end), true
+		if t.Start.IsZero() {
+			t.Start = k.end
+		}
+		if k.interrupted {
+			t.First, t.Finish = timep(k.first), "interrupted"
+			ts = append(ts, t)
+			continue
+		}
+		prompt, cached, out := int(k.usage.Input), int(k.usage.Cached), int(k.usage.Output)
+		t.Prompt, t.Cached, t.Output = &prompt, &cached, &out
+		if i == len(c.recent)-1 && c.failed {
+			t.Finish = "error"
+		}
+		ts = append(ts, t)
+	}
+	var last *Turn
+	switch {
+	case c.running && !c.tools.IsZero():
+		last = &Turn{Done: true, Finish: "tool_calls", End: timep(c.tools)}
+	case c.running && !c.open.IsZero():
+		t := pendingAfter(base, c.open)
+		t.First = timep(c.first)
+		ts = append(ts, t)
+		last = &t
+	case c.running && len(ts) > 0:
+		last = &ts[len(ts)-1] // its last call is in, and the turn hasn't completed yet
+	case !c.done.IsZero():
+		last = &Turn{Done: true, End: timep(c.done)}
+	}
+	return ts, last
 }
 
 // session is the conversation so far. Its context is its last call's prompt;
 // full (the window) when the server has said so since; after a compaction,
 // Codex's estimate of what's left, or unknown until the next call.
 func (c *codexConv) session(env sessionEnv, mtime time.Time) (Session, bool) {
-	s := Session{Harness: HarnessCodexLocal, ID: c.id, Parent: c.parent, Subagent: c.parent != "", Model: c.model,
+	s := Session{Harness: HarnessCodexLocal, ID: c.id, Parent: c.parent, Subagent: c.parent != "", Model: c.model, Title: c.title,
 		Origin: env.origins[c.provider], Project: c.project, Started: timep(c.started), Updated: c.updated,
 		Turns: c.turns, Calls: c.calls, Compactions: c.compactions}
 	if c.compacted != nil {
@@ -278,6 +426,9 @@ func (c *codexConv) session(env sessionEnv, mtime time.Time) (Session, bool) {
 		s.Last = &Call{Start: timep(c.callStart), End: timep(c.callEnd), Prompt: &prompt, Cached: &cached, Output: &out, Finish: fin}
 	}
 	s.Context = contextOf(window, used)
+	var last *Turn
+	s.turns, last = c.turnsNow(env)
+	s.setStatus(last, false, env.now)
 	return s, true
 }
 

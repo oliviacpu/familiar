@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"os"
@@ -465,6 +466,85 @@ func TestMQTTDiscovery(t *testing.T) {
 	}
 }
 
+// The machine statistics ai-dash reads: memory used everywhere, pressure and
+// swap on a Mac, and NVIDIA's memory, power and processes.
+func TestMachineStatsDiscovery(t *testing.T) {
+	b := newFakeBroker(t, "spellbook", fakePassword)
+	m := testMQTT(t, b, fakePassword)
+	if err := m.send(context.Background(), buildSensors(testReading(), nil, withDefaults(Config{}))); err != nil {
+		t.Fatal(err)
+	}
+	before := lastJSON(t, b, discoveryTopic)["components"].(map[string]any)
+
+	r := testReading()
+	r.MemoryUsed, r.MemoryTotal, r.MemoryPressure, r.PressureLevel, r.SwapUsed = f(20.5), f(36), f(82), "normal", f(2.68)
+	r.GPU, r.GPUMemory, r.GPUMemTotal, r.GPUPower = f(31), f(9876), f(12282), f(118.47)
+	r.GPUProcesses = []GPUProcess{{Name: "ollama", MemoryMiB: 5120}, {Name: "python3", MemoryMiB: 1438}}
+	if err := m.send(context.Background(), buildSensors(r, nil, withDefaults(Config{}))); err != nil {
+		t.Fatal(err)
+	}
+	cmps := lastJSON(t, b, discoveryTopic)["components"].(map[string]any)
+	// Discovery only grows: what was described before is described the same way.
+	for id, c := range before {
+		if !reflect.DeepEqual(cmps[id], c) {
+			t.Errorf("%s changed:\n was %v\n now %v", id, c, cmps[id])
+		}
+	}
+	attrs := func(id string) map[string]any {
+		return map[string]any{"json_attributes_topic": stateTopic, "json_attributes_template": "{{ value_json.attrs." + id + " | tojson }}"}
+	}
+	want := map[string]map[string]any{
+		"memory_used": {"platform": "sensor", "unique_id": "familiar_spellbook_memory_used", "default_entity_id": "sensor.macbook_memory_used",
+			"name": "Memory used", "device_class": "data_size", "unit_of_measurement": "GiB", "state_class": "measurement", "icon": "mdi:memory",
+			"value_template": "{{ value_json.memory_used }}"},
+		"memory_pressure": {"platform": "sensor", "unique_id": "familiar_spellbook_memory_pressure", "default_entity_id": "sensor.macbook_memory_pressure",
+			"name": "Memory pressure", "unit_of_measurement": "%", "state_class": "measurement", "icon": "mdi:gauge",
+			"value_template": "{{ value_json.memory_pressure }}"},
+		"swap_used": {"platform": "sensor", "unique_id": "familiar_spellbook_swap_used", "default_entity_id": "sensor.macbook_swap_used",
+			"name": "Swap used", "device_class": "data_size", "unit_of_measurement": "GiB", "state_class": "measurement", "icon": "mdi:swap-horizontal",
+			"value_template": "{{ value_json.swap_used }}"},
+		"gpu_memory_used": {"platform": "sensor", "unique_id": "familiar_spellbook_gpu_memory_used", "default_entity_id": "sensor.macbook_gpu_memory_used",
+			"name": "GPU memory used", "device_class": "data_size", "unit_of_measurement": "MiB", "state_class": "measurement", "icon": "mdi:expansion-card",
+			"value_template": "{{ value_json.gpu_memory_used }}"},
+		"gpu_power": {"platform": "sensor", "unique_id": "familiar_spellbook_gpu_power", "default_entity_id": "sensor.macbook_gpu_power",
+			"name": "GPU power", "device_class": "power", "unit_of_measurement": "W", "state_class": "measurement",
+			"value_template": "{{ value_json.gpu_power }}"},
+		// The GPU keeps its IDs and gains the attributes its processes are in.
+		"gpu": {"platform": "sensor", "unique_id": "familiar_spellbook_gpu", "default_entity_id": "sensor.macbook_gpu",
+			"name": "GPU", "unit_of_measurement": "%", "state_class": "measurement", "icon": "mdi:expansion-card",
+			"value_template": "{{ value_json.gpu }}"},
+	}
+	for _, id := range []string{"memory_used", "memory_pressure", "gpu_memory_used", "gpu"} {
+		maps.Copy(want[id], attrs(id))
+	}
+	for id, w := range want {
+		if got := cmps[id]; !reflect.DeepEqual(got, any(w)) {
+			t.Errorf("%s:\n got %v\nwant %v", id, got, w)
+		}
+	}
+
+	s := lastJSON(t, b, stateTopic)
+	for k, v := range map[string]any{"memory_used": 20.5, "memory_pressure": 82.0, "swap_used": 2.68, "gpu_memory_used": 9876.0, "gpu_power": 118.5} {
+		if s[k] != v {
+			t.Errorf("state %s = %v, want %v", k, s[k], v)
+		}
+	}
+	a := s["attrs"].(map[string]any)
+	for id, v := range map[string]any{
+		"memory_used":     map[string]any{"total_gib": 36.0},
+		"memory_pressure": map[string]any{"level": "normal"},
+		"gpu_memory_used": map[string]any{"total_mib": 12282.0},
+		"gpu": map[string]any{"processes": []any{
+			map[string]any{"name": "ollama", "memory_mib": 5120.0},
+			map[string]any{"name": "python3", "memory_mib": 1438.0},
+		}},
+	} {
+		if !reflect.DeepEqual(a[id], v) {
+			t.Errorf("attrs.%s = %v, want %v", id, a[id], v)
+		}
+	}
+}
+
 func TestMQTTState(t *testing.T) {
 	b := newFakeBroker(t, "spellbook", fakePassword)
 	m := testMQTT(t, b, fakePassword)
@@ -891,9 +971,10 @@ func TestAITopics(t *testing.T) {
 }
 
 // familiar/<id>/ai/sessions goes with each reading that has the
-// conversations, retained at QoS 1; their sensors are described once.
+// conversations, retained at QoS 1, and familiar/<id>/ai/turns with it;
+// their sensors are described once.
 func TestAISessionsTopic(t *testing.T) {
-	const topic = "familiar/spellbook/ai/sessions"
+	const topic, turnsTopic = "familiar/spellbook/ai/sessions", "familiar/spellbook/ai/turns"
 	b := newFakeBroker(t, "spellbook", fakePassword)
 	m := testMQTT(t, b, fakePassword)
 	a := &agent{cfg: withDefaults(Config{Name: "spellbook"}), transport: m, types: map[string]string{}, aiEvery: time.Hour}
@@ -903,13 +984,20 @@ func TestAISessionsTopic(t *testing.T) {
 		if _, err := a.report(context.Background(), r); err != nil {
 			t.Fatal(err)
 		}
+		waitFor(t, "the conversations and their turns", func() bool { return len(b.messages(turnsTopic)) == i+1 })
 		ms := b.messages(topic)
 		if len(ms) != i+1 || !ms[i].Retained || ms[i].QoS != 1 {
 			t.Fatalf("sessions %d: %+v", i, ms)
 		}
 		var s ai.Sessions
-		if err := json.Unmarshal([]byte(ms[i].Payload), &s); err != nil || s.V != 1 || len(s.Harnesses) != 3 || len(s.Sessions) != 1 {
+		if err := json.Unmarshal([]byte(ms[i].Payload), &s); err != nil || s.V != 1 || len(s.Harnesses) != 3 || len(s.Sessions) != 3 {
 			t.Errorf("payload: %v %+v", err, s)
+		}
+		ts := b.messages(turnsTopic)
+		var turns ai.Turns
+		if len(ts) != i+1 || !ts[i].Retained || ts[i].QoS != 1 || json.Unmarshal([]byte(ts[i].Payload), &turns) != nil || turns.V != 1 ||
+			turns.Turns == nil || !turns.At.Equal(s.At) {
+			t.Errorf("turns %d: %+v", i, ts)
 		}
 		state := lastJSON(t, b, stateTopic)
 		if st == "idle" && (state["ai_harness_hermes_sessions"] != 0.0 || state["ai_harness_hermes_context_used"] != nil) {
@@ -926,7 +1014,9 @@ func TestAISessionsTopic(t *testing.T) {
 		t.Errorf("claude-local sessions: %v", c)
 	}
 	r := testReading()
-	if _, err := a.report(context.Background(), r); err != nil || len(b.messages(topic)) != 3 {
+	_, err := a.report(context.Background(), r)
+	time.Sleep(100 * time.Millisecond)
+	if err != nil || len(b.messages(topic)) != 3 {
 		t.Errorf("sent without conversations: %v", err)
 	}
 }
@@ -1021,7 +1111,7 @@ func TestAITopicsSkipWhatCantBeSent(t *testing.T) {
 	a.publishAI(context.Background())
 	sess := aiSessions("busy")
 	sess.Harnesses[0].Context.Fill = f(math.Inf(1))
-	a.publishSessions(context.Background(), sess)
+	a.publishSessions(sess)
 	a.publishLive(ai.LiveUpdate{Engine: "front", At: time.Now(), Live: ai.Live{Phase: ai.PhaseDecode, Decode: f(math.NaN())}})
 	time.Sleep(200 * time.Millisecond)
 	for _, topic := range []string{aiTopic, aiTopic + "/sessions", aiTopic + "/live"} {

@@ -55,7 +55,12 @@ const openCodeSchema = "CREATE TABLE `session_v2` (`id` text PRIMARY KEY, `proje
 	" `idle_outcome` text, `time_compacting` integer, `time_archived` integer, `time_suspended` integer, `resume_attempts` integer DEFAULT 0 NOT NULL);\n" +
 	"CREATE TABLE `session_message` (`id` text PRIMARY KEY, `session_id` text NOT NULL, `type` text NOT NULL, `seq` integer NOT NULL," +
 	" `time_created` integer NOT NULL, `time_updated` integer NOT NULL, `data` text NOT NULL);\n" +
-	"CREATE UNIQUE INDEX `session_message_session_seq_idx` ON `session_message` (`session_id`,`seq`);\n"
+	"CREATE UNIQUE INDEX `session_message_session_seq_idx` ON `session_message` (`session_id`,`seq`);\n" +
+	"CREATE INDEX `session_message_time_created_idx` ON `session_message` (`time_created`);\n" +
+	"CREATE TABLE `session_part` (`message_id` text NOT NULL, `session_id` text NOT NULL, `ordinal` integer NOT NULL, `type` text NOT NULL," +
+	" `call_id` text, `time_created` integer NOT NULL, `time_updated` integer NOT NULL, `data` text NOT NULL," +
+	" CONSTRAINT `session_part_pk` PRIMARY KEY(`message_id`, `ordinal`));\n" +
+	"CREATE INDEX `session_part_session_message_idx` ON `session_part` (`session_id`,`message_id`,`ordinal`);\n"
 
 func sqliteExec(t *testing.T, bin, db, sql string) {
 	t.Helper()
@@ -79,8 +84,8 @@ func js(t *testing.T, v any) string {
 
 // The SELECTs run on real databases with sqlite3: a Hermes one that another
 // sqlite3 is writing (WAL, rows not yet checkpointed, a transaction open)
-// and an OpenCode one. Prompts, replies, reasoning, titles and keys are all
-// the sentinel, and none of it comes out.
+// and an OpenCode one. Prompts, replies, reasoning and keys are all the
+// sentinel, and none of it comes out; the titles do.
 func TestSQLiteStores(t *testing.T) {
 	bin, err := exec.LookPath("sqlite3")
 	if err != nil {
@@ -122,11 +127,12 @@ func TestSQLiteStores(t *testing.T) {
 	fmt.Fprintf(&h, `INSERT INTO sessions (id, source, model, model_config, system_prompt, title, parent_session_id, started_at, ended_at,
   message_count, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cwd, billing_base_url,
   last_activity_at, api_call_count, origin_json, display_name, last_activity_description) VALUES
- ('h1', 'cli', 'qwen3.6:35b-mlx', %[1]s, %[2]s, %[2]s, NULL, %[3]s, NULL, 5, 1200, 450, 28000, 0, 0, '/Users/x/Source/record-crate',
+ ('h1', 'cli', 'qwen3.6:35b-mlx', %[1]s, %[2]s, 'Plan the
+ release', NULL, %[3]s, NULL, 5, 1200, 450, 28000, 0, 0, '/Users/x/Source/record-crate',
   'http://127.0.0.1:11430/v1', %[4]s, 3, %[2]s, %[2]s, %[2]s),
  ('h1-delegate', 'subagent', 'qwen3.8:27b', '{"_delegate_from": "h1"}', %[2]s, NULL, 'h1', %[5]s, %[5]s, 2, 10, 5, 0, 0, 1,
   '/Users/x/Source/record-crate', 'http://rgb.example.ts.net:11435/v1', %[5]s, 1, NULL, NULL, NULL),
- ('h2', 'oneshot', 'm', 'not json', %[2]s, %[2]s, NULL, %[6]s, NULL, 0, 0, 0, 0, 0, 0, '/', NULL, %[6]s, 0, NULL, NULL, NULL),
+ ('h2', 'oneshot', 'm', 'not json', %[2]s, NULL, NULL, %[6]s, NULL, 0, 0, 0, 0, 0, 0, '/', NULL, %[6]s, 0, NULL, NULL, NULL),
  ('h-old', 'cli', 'm', NULL, %[2]s, %[2]s, NULL, %[7]s, NULL, 0, 0, 0, 0, 0, 0, NULL, NULL, %[7]s, 0, NULL, NULL, NULL);
 INSERT INTO session_model_usage (session_id, model, billing_provider, billing_base_url, task, api_call_count, first_seen, last_seen) VALUES
  ('h1', 'qwen3.6:35b-mlx', 'custom', 'http://127.0.0.1:11434/v1', '', 1, %[3]s, %[3]s),
@@ -185,8 +191,8 @@ SELECT 'ready';
 	model := js(t, map[string]any{"id": "qwen3.6:35b", "providerID": "rgb", "variant": "high"})
 	fmt.Fprintf(&o, "INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version, tokens_input, tokens_output,"+
 		" tokens_reasoning, tokens_cache_read, tokens_cache_write, model, time_created, time_updated, summary_diffs, metadata) VALUES"+
-		" ('ses_1', 'p', NULL, %[1]s, '/Users/x/Source/familiar', %[1]s, '1', 900, 300, 20, 40000, 0, %[2]s, %[3]d, %[4]d, %[1]s, %[1]s),"+
-		" ('ses_2', 'p', 'ses_1', 's', '/Users/x/Source/familiar', %[1]s, '1', 5, 5, 0, 0, 0, %[2]s, %[4]d, %[4]d, NULL, NULL);\n",
+		" ('ses_1', 'p', NULL, %[1]s, '/Users/x/Source/familiar', 'Port ai-dash to MQTT', '1', 900, 300, 20, 40000, 0, %[2]s, %[3]d, %[4]d, %[1]s, %[1]s),"+
+		" ('ses_2', 'p', 'ses_1', 's', '/Users/x/Source/familiar', NULL, '1', 5, 5, 0, 0, 0, %[2]s, %[4]d, %[4]d, NULL, NULL);\n",
 		q(sentinel), model, ms(time.Hour), ms(2*time.Minute))
 	msg := func(id string, seq int, typ, data string) {
 		fmt.Fprintf(&o, "INSERT INTO session_message VALUES (%s, 'ses_1', %s, %d, %d, %d, %s);\n", q(id), q(typ), seq, ms(time.Hour), ms(time.Hour), data)
@@ -208,6 +214,9 @@ SELECT 'ready';
 	msg("m4", 4, "assistant", call("stop", 400, 20000, 200, 5*time.Minute, 4*time.Minute))
 	msg("m5", 5, "assistant", call("", 0, 0, 0, time.Minute, 0))
 	msg("m6", 6, "assistant", q("{not json "+sentinel))
+	fmt.Fprintf(&o, "INSERT INTO session_part VALUES ('m2', 'ses_1', 0, 'tool', 'c1', %[1]d, %[2]d, %[3]s), ('m4', 'ses_1', 0, 'text', NULL, %[1]d, %[1]d, %[4]s);\n",
+		ms(10*time.Minute), ms(9*time.Minute), js(t, map[string]any{"type": "tool", "state": map[string]any{"status": "completed", "output": sentinel}}),
+		js(t, map[string]any{"type": "text", "text": sentinel}))
 	sqliteExec(t, bin, st.openCodeDB, o.String())
 
 	r := newSessionReader(st, t.Logf)
@@ -262,9 +271,45 @@ SELECT 'ready';
 	if l := o1.Last; l == nil || l.Finish != "stop" || *l.Cached != 20000 || *l.Output != 200 || !l.End.Equal(now.Add(-4*time.Minute)) {
 		t.Errorf("ses_1's last call: %+v", l)
 	}
-	if o2 := byID["ses_2"]; !o2.Subagent || o2.Parent != "ses_1" || o2.Last != nil {
+	if o2 := byID["ses_2"]; !o2.Subagent || o2.Parent != "ses_1" || o2.Last != nil || o2.Title != "" || o2.Status != StatusIdle {
 		t.Errorf("ses_2: %+v", o2)
 	}
+	// Titles, agents and statuses, from the real tables: h1's last message by time is its reply (its
+	// compaction summary came later by id); ses_1's newest call that's JSON is still running.
+	if h1.Title != "Plan the release" || h1.Agent != "cli" || h1.Status != StatusIdle || !h1.Since.Equal(now.Add(-time.Minute)) {
+		t.Errorf("h1's title and status: %q %q %s %v", h1.Title, h1.Agent, h1.Status, h1.Since)
+	}
+	if h2 := byID["h2"]; h2.Title != "" || h2.Agent != "oneshot" || h2.Status != StatusIdle {
+		t.Errorf("h2's title and status: %+v", h2)
+	}
+	if o1.Title != "Port ai-dash to MQTT" || o1.Agent != "build" || o1.Status != StatusWaiting || !o1.Since.Equal(now.Add(-time.Minute)) {
+		t.Errorf("ses_1's title and status: %q %q %s %v", o1.Title, o1.Agent, o1.Status, o1.Since)
+	}
+	type key struct {
+		harness, session string
+		done             bool
+		finish           string
+	}
+	var got []key
+	for _, x := range s.Turns {
+		got = append(got, key{x.Harness, x.Session, x.Done, x.Finish})
+	}
+	// Newest first by when each call was asked: ses_1's running call (1 min ago), h1's last (asked at its tool's
+	// result, 2 min), the delegate's (its session's start, 3 min), then h1's and ses_1's first two (5 and 10 min).
+	want := []key{{HarnessOpenCode, "ses_1", false, ""}, {HarnessHermes, "h1", true, "stop"}, {HarnessHermes, "h1-delegate", true, ""},
+		{HarnessHermes, "h1", true, "tool_calls"}, {HarnessOpenCode, "ses_1", true, "stop"}, {HarnessOpenCode, "ses_1", true, "tool-calls"}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("turns:\n got %v\nwant %v", got, want)
+	}
+	for _, x := range s.Turns {
+		if x.Session == "h1" && x.Finish == "stop" && (!x.Start.Equal(now.Add(-2*time.Minute)) || x.Model != "Qwen3.6-35B-A3B-4bit" || !is(x.Prompt, 30000)) {
+			t.Errorf("h1's last turn: %+v", x)
+		}
+		if x.Session == "ses_1" && x.Finish == "stop" && (!is(x.Prompt, 20400) || !is(x.Output, 200) || x.Agent != "build" || x.Origin != "rgb.example.ts.net:11435") {
+			t.Errorf("ses_1's finished turn: %+v", x)
+		}
+	}
+	noSentinel(t, "the turns", s.Turns)
 	hs := map[string]Harness{}
 	for _, h := range s.Harnesses {
 		hs[h.Name] = h

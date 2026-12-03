@@ -130,8 +130,8 @@ func pickSlot(slots []slot, task *int) *slot {
 	return nil
 }
 
-// polyMetrics is PolyStrata's JSON /metrics, the parts Familiar uses.
-// conversation_cache and history are left out.
+// polyMetrics is PolyStrata's JSON /metrics, the parts Familiar uses. Its
+// history is left out.
 type polyMetrics struct {
 	Engine *struct {
 		MaxContext *float64 `json:"max_context"`

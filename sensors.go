@@ -56,6 +56,9 @@ func buildSensors(r Reading, act *activity, cfg Config) []Sensor {
 	rate := func(id, name, icon string, v float64) Sensor {
 		return Sensor{UniqueID: id, Type: "sensor", Name: name, Icon: icon, State: v, Unit: "Mbit/s", DeviceClass: "data_rate", StateClass: "measurement"}
 	}
+	size := func(id, name, icon string, v float64, unit string) Sensor {
+		return Sensor{UniqueID: id, Type: "sensor", Name: name, Icon: icon, State: v, Unit: unit, DeviceClass: "data_size", StateClass: "measurement"}
+	}
 	out := []Sensor{
 		pct("cpu", "CPU", "mdi:cpu-64-bit", r.CPU),
 		pct("memory", "Memory", "mdi:memory", r.Memory),
@@ -63,6 +66,23 @@ func buildSensors(r Reading, act *activity, cfg Config) []Sensor {
 	}
 	if a := driveAttributes(r.Health, r.DiskDrive); a != nil {
 		out[2].Attributes = a
+	}
+	if r.MemoryUsed != nil {
+		s := size("memory_used", "Memory used", "mdi:memory", round(*r.MemoryUsed, 2), "GiB")
+		if r.MemoryTotal != nil {
+			s.Attributes = map[string]any{"total_gib": round(*r.MemoryTotal, 2)}
+		}
+		out = append(out, s)
+	}
+	if r.MemoryPressure != nil {
+		s := pct("memory_pressure", "Memory pressure", "mdi:gauge", *r.MemoryPressure)
+		if r.PressureLevel != "" {
+			s.Attributes = map[string]any{"level": r.PressureLevel}
+		}
+		out = append(out, s)
+	}
+	if r.SwapUsed != nil {
+		out = append(out, size("swap_used", "Swap used", "mdi:swap-horizontal", round(*r.SwapUsed, 2), "GiB"))
 	}
 	for _, d := range r.Disks {
 		s := pct(d.ID, d.Name, "mdi:harddisk", d.Used)
@@ -81,7 +101,22 @@ func buildSensors(r Reading, act *activity, cfg Config) []Sensor {
 		out = append(out, temp("cpu_temperature", "CPU temperature", *r.CPUTemp))
 	}
 	if r.GPU != nil {
-		out = append(out, pct("gpu", "GPU", "mdi:expansion-card", *r.GPU))
+		s := pct("gpu", "GPU", "mdi:expansion-card", *r.GPU)
+		if r.GPUProcesses != nil {
+			s.Attributes = map[string]any{"processes": r.GPUProcesses}
+		}
+		out = append(out, s)
+	}
+	if r.GPUMemory != nil {
+		s := size("gpu_memory_used", "GPU memory used", "mdi:expansion-card", round(*r.GPUMemory, 0), "MiB")
+		if r.GPUMemTotal != nil {
+			s.Attributes = map[string]any{"total_mib": round(*r.GPUMemTotal, 0)}
+		}
+		out = append(out, s)
+	}
+	if r.GPUPower != nil {
+		out = append(out, Sensor{UniqueID: "gpu_power", Type: "sensor", Name: "GPU power", State: round(*r.GPUPower, 1),
+			Unit: "W", DeviceClass: "power", StateClass: "measurement"})
 	}
 	if r.GPUTemp != nil {
 		out = append(out, temp("gpu_temperature", "GPU temperature", *r.GPUTemp))
@@ -154,6 +189,7 @@ type agent struct {
 	liveBusy  bool
 	liveErr   string
 	sessErr   string
+	feed      aiFeed // the topics that follow changes (ai_feed.go)
 
 	// The last reading and how sending it went, for the menu. mu guards them:
 	// the menu first reads them while the loop is already reporting.
@@ -173,6 +209,7 @@ func newAgent(cfg Config) *agent {
 		if err != nil {
 			log.Printf("model servers: %v", err) // each part says what's done instead
 		}
+		ac.OnCalls, ac.OnSessions = a.publishCalls, a.publishSessions
 		a.ai = ai.New(ac)
 	}
 	if cfg.MQTTURL != "" {
@@ -234,7 +271,10 @@ func (a *agent) report(ctx context.Context, r Reading) (int, error) {
 		a.publishAI(ctx)
 	}
 	if r.AISessions != nil && err == nil {
-		a.publishSessions(ctx, r.AISessions)
+		a.publishSessions(r.AISessions)
+	}
+	if err == nil {
+		a.resendCalls()
 	}
 	return len(out), err
 }
@@ -310,20 +350,6 @@ func (a *agent) publishAI(ctx context.Context) {
 	logOnce(&a.aiErr, "sending the model servers' snapshot", err)
 }
 
-// publishSessions sends the harnesses' conversations to
-// familiar/<id>/ai/sessions (retained, QoS 1), with each reading, waiting
-// no longer than ctx allows. Only the MQTT transport has topics.
-func (a *agent) publishSessions(ctx context.Context, s *ai.Sessions) {
-	t, ok := a.transport.(topics)
-	if !ok {
-		return
-	}
-	err := sendJSON(ctx, t, "ai/sessions", s, true, 1)
-	a.aiMu.Lock()
-	defer a.aiMu.Unlock()
-	logOnce(&a.sessErr, "sending the harnesses' conversations", err)
-}
-
 // sendJSON publishes v as JSON, or nothing at all when it can't be JSON (a
 // NaN somewhere): an empty retained message in its place would wipe the
 // topic.
@@ -349,6 +375,7 @@ func logOnce(last *string, what string, err error) {
 
 // stopAI drops a snapshot held back for the topic, when reporting stops.
 func (a *agent) stopAI() {
+	a.feed.stop()
 	a.aiMu.Lock()
 	defer a.aiMu.Unlock()
 	if a.aiTimer != nil {
