@@ -124,6 +124,36 @@ func TestSamplerDecodeStartsAtTheFirstToken(t *testing.T) {
 	}
 }
 
+// L-RGB-6: a conversation restored from a cache but reported as read is
+// counted as cached, and the reading speed starts after it (rgb, 2026-12-03
+// 09:05: 0 to 44,941 read within a second, shown as 44,941 tok/s falling to
+// 5,505 while the engine's timings said 519.6).
+func TestSamplerCacheRestoreReportedAsRead(t *testing.T) {
+	s := newSampler(time.Second, "PolyStrata")
+	s.observe(at(0), lslot(4, false, 0, 0, 0), "m")
+	s.observe(at(time.Second), lslot(5, true, 0, 0, 0), "m")
+	s.observe(at(1300*time.Millisecond), lslot(5, true, 44941, 0, 0), "m")
+	if !is(s.live.Current.Cached, 44941) || s.live.Prefill != nil {
+		t.Errorf("the restored prefix is cached, with no reading speed yet: %+v, %v", s.live.Current, s.live.Prefill)
+	}
+	s.observe(at(1800*time.Millisecond), lslot(5, true, 45200, 0, 0), "m")
+	if r := s.live.Prefill; r == nil || *r < 100 || *r > 2000 {
+		t.Errorf("reading speed %v, want about 518 tok/s, the 259 tokens actually read", r)
+	}
+	s.observe(at(2*time.Second), lslot(5, true, 45300, 0, 3), "m")
+	s.observe(at(3*time.Second), lslot(5, false, 0, 0, 0), "m")
+	if r := s.recent[0]; !is(r.Cached, 44941) || !is(r.Prompt, 45300) {
+		t.Errorf("the record: %+v", r)
+	}
+	// llama-server's 4,096-token steps, however fast, are reading.
+	l := newSampler(time.Second, "llama-server")
+	l.observe(at(0), lslot(8, true, 0, 0, 0), "m")
+	l.observe(at(100*time.Millisecond), lslot(8, true, 4096, 0, 0), "m")
+	if !is(l.live.Current.Cached, 0) || l.live.Prefill == nil {
+		t.Errorf("a llama-server step taken for a restore: %+v", l.live.Current)
+	}
+}
+
 // L-POLY-1
 func TestSamplerPolyStrata(t *testing.T) {
 	s := newSampler(time.Second, "PolyStrata")
