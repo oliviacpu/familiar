@@ -113,6 +113,8 @@ type Request struct {
 	Finish   string     `json:"finish,omitempty"`    // stop, length…
 	Effort   string     `json:"effort,omitempty"`    // what the front ran it at
 	Budget   *int       `json:"budget,omitempty"`    // its thinking budget
+	Status   *int       `json:"status,omitempty"`    // its HTTP status, when it wasn't 2xx
+	API      string     `json:"api,omitempty"`       // chat, anthropic, responses, ollama or other (the router's records)
 	// Incomplete: it was cut off, or Familiar lost sight of it before it
 	// ended. Kept with its counts; its speeds never count.
 	Incomplete bool `json:"incomplete,omitempty"`

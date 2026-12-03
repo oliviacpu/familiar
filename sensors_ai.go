@@ -18,8 +18,15 @@ import (
 // icons and whether a sensor has attributes never change with the state:
 // MQTT takes them only from discovery, and a change would describe the
 // computer again. Detail that changes with each request goes to
-// familiar/<id>/ai, not into attributes: no lists of requests here, and no
-// GPU figures (Familiar has its own GPU sensors).
+// familiar/<id>/ai, not into the state's attributes: no lists of requests
+// there, and no GPU figures (Familiar has its own GPU sensors). Sensors of
+// their own, each ending in _detail, read that detail as attributes from the
+// AI topics instead (AttrTopic): each engine's last requests, the router's
+// calls and each harness's sessions, trimmed by their templates (below). They
+// change with every call, so they're kept apart from the sensors whose
+// history and statistics matter, for Home Assistant's recorder to leave out
+// (sensor.*_ai_*_detail*): their names start with "AI", so their entity IDs
+// match that, with a _2 after them too.
 
 var aiSensorID = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
 
@@ -101,7 +108,8 @@ func engineSensors(e ai.Engine) []Sensor {
 	total := func(suffix, label, icon, unit string, v *int64) Sensor {
 		return Sensor{UniqueID: id + suffix, Type: "sensor", Name: name + " " + label, Icon: icon, State: orNil(v), Unit: unit, StateClass: "total_increasing"}
 	}
-	out := []Sensor{{UniqueID: id, Type: "sensor", Name: name, Icon: "mdi:robot", State: e.State, Attributes: engineAttributes(e)}}
+	out := []Sensor{{UniqueID: id, Type: "sensor", Name: name, Icon: "mdi:robot", State: e.State, Attributes: engineAttributes(e)},
+		detailSensor(id+"_detail", name, len(e.Recent), "requests", "ai", requestsTemplate(e.Name))}
 	if can.busy {
 		var busy any
 		if e.State != ai.StateOff {
@@ -173,6 +181,15 @@ func engineSensors(e ai.Engine) []Sensor {
 		out = append(out, total("_requests", "requests", "mdi:counter", "requests", t.Requests))
 	}
 	return out
+}
+
+// detailSensor is one of the sensors that carry the AI topics' detail as
+// attributes, kept apart for the recorder to leave out: "AI <what> detail",
+// whose state is how many items the topic has for it, with no state class,
+// so it has no statistics.
+func detailSensor(id, what string, n any, unit, topic, template string) Sensor {
+	return Sensor{UniqueID: id, Type: "sensor", Name: "AI " + what + " detail", Icon: "mdi:format-list-bulleted", State: n, Unit: unit,
+		AttrTopic: topic, AttrTemplate: template}
 }
 
 // orNil is a value as a sensor's state: nil (unknown) for none.
@@ -312,18 +329,20 @@ func routerSensors(r ai.Router) []Sensor {
 		total("ai_router_fallbacks", "Router fallbacks", "mdi:swap-horizontal", r.Fallbacks),
 		total("ai_router_errors", "Router errors", "mdi:alert-circle-outline", r.Errors),
 		Sensor{UniqueID: "ai_router_first_token", Type: "sensor", Name: "Router first token", Icon: "mdi:timer-outline",
-			State: rounded(r.TTFT, 2), Unit: "s", DeviceClass: "duration", StateClass: "measurement"})
+			State: rounded(r.TTFT, 2), Unit: "s", DeviceClass: "duration", StateClass: "measurement"},
+		detailSensor("ai_router_detail", "router", live, "calls", "ai/calls", callsTemplate))
 }
 
 // aiHarnessName is what Home Assistant calls each agent harness.
 var aiHarnessName = map[string]string{ai.HarnessHermes: "Hermes", ai.HarnessOpenCode: "OpenCode", ai.HarnessClaudeLocal: "claude-local", ai.HarnessCodexLocal: "codex-local"}
 
 // harnessSensors are the agent harnesses' (package ai, sessions.go): a fixed
-// three per harness whose store is on this computer, ai_harness_<name>, on
-// every reading. How many sessions are active, and the latest one's context,
-// unknown while there's none. A harness whose store couldn't be read shows
-// unknown, with the error. Each session's detail goes to
-// familiar/<id>/ai/sessions, not here.
+// five per harness whose store is on this computer, ai_harness_<name>, on
+// every reading. How many sessions are active, the latest one's context,
+// unknown while there's none, and what its latest session is doing (its
+// status, one of statusOptions); and its detail sensor, with its last 12
+// sessions as attributes from familiar/<id>/ai/sessions. A harness whose
+// store couldn't be read shows unknown, with the error.
 func harnessSensors(s *ai.Sessions) []Sensor {
 	if s == nil {
 		return nil
@@ -356,9 +375,76 @@ func harnessSensors(s *ai.Sessions) []Sensor {
 			Sensor{UniqueID: id + "_context_used", Type: "sensor", Name: name + " context used", Icon: "mdi:text-box",
 				State: orNil(c.Used), Unit: "tokens", StateClass: "measurement", Attributes: window},
 			Sensor{UniqueID: id + "_context_fill", Type: "sensor", Name: name + " context fill", Icon: "mdi:gauge",
-				State: rounded(c.Fill, 1), Unit: "%", StateClass: "measurement"})
+				State: rounded(c.Fill, 1), Unit: "%", StateClass: "measurement"},
+			Sensor{UniqueID: id + "_status", Type: "sensor", Name: name + " status", Icon: "mdi:forum-outline",
+				State: latestStatus(s, h), Options: statusOptions},
+			detailSensor(id+"_detail", name+" sessions", state, "sessions", "ai/sessions", harnessTemplate(h.Name)))
 	}
 	return out
+}
+
+// statusOptions are what a harness's status can be: an enum in Home
+// Assistant, whose history keeps each change and nothing else.
+var statusOptions = []string{ai.StatusGenerating, ai.StatusWaiting, ai.StatusTools, ai.StatusIdle, ai.StatusStale}
+
+// latestStatus is what a harness's latest session (subagents apart) is
+// doing: generating, waiting, tools, idle or stale; unknown with none, or
+// when its store couldn't be read.
+func latestStatus(s *ai.Sessions, h ai.Harness) any {
+	if h.Error != "" {
+		return nil
+	}
+	for _, x := range s.Sessions { // newest first
+		if x.Harness == h.Name && !x.Subagent && x.Status != "" {
+			return x.Status
+		}
+	}
+	return nil
+}
+
+// The attribute templates (Jinja, rendered by Home Assistant on each
+// message to the topic) pick a short list and a few fields from the AI
+// topics, and give a JSON object, as json_attributes_template must. With
+// every field at its longest they come to at most 15 calls (14.2 KB), 12
+// sessions (14.8 KB) or 12 requests (6.4 KB), under the 16 KB of attributes
+// Home Assistant's recorder keeps, when ids and the names of models, hosts
+// and folders are plain ASCII, as they are here (their limits count
+// characters, and another script takes up to 4 bytes a character); titles
+// are counted at 4 bytes a character. The recorder is best told to leave
+// these sensors out anyway (they change with every call).
+
+// callsTemplate makes the router's calls (familiar/<id>/ai/calls) into
+// {"calls": [...]}: those in flight, then the newest finished, 15 in all,
+// each marked live or not.
+const callsTemplate = `{%- set live = (value_json.live or [])[:15] -%}
+{%- set ns = namespace(calls=[]) -%}
+{%- for c in live + (value_json.recent or [])[:15 - (live | length)] -%}
+{%- set u = c.get('usage') or {} -%}
+{%- set ns.calls = ns.calls + [{'live': loop.index <= (live | length), 'id': c.get('id'), 'start': c.get('start'), 'first': c.get('first'), 'end': c.get('end'), 'agent': c.get('agent'), 'api': c.get('api'), 'host': c.get('host'), 'model': c.get('model'), 'requested': c.get('requested'), 'effort': c.get('effort'), 'status': c.get('status'), 'finish': c.get('finish'), 'fallback': c.get('fallback'), 'error': c.get('error'), 'prompt': u.get('prompt'), 'cached': u.get('cached'), 'output': u.get('output')}] -%}
+{%- endfor -%}
+{{ {'calls': ns.calls} | tojson }}`
+
+// harnessTemplate makes one harness's sessions (familiar/<id>/ai/sessions,
+// newest first) into {"sessions": [...]}, at most 12, without their parent
+// and server (the topic has them).
+func harnessTemplate(harness string) string {
+	return `{%- set ns = namespace(sessions=[]) -%}
+{%- for s in ((value_json.sessions or []) | selectattr('harness', 'eq', '` + harness + `') | list)[:12] -%}
+{%- set ns.sessions = ns.sessions + [{'id': s.get('id'), 'subagent': s.get('subagent', false), 'title': s.get('title'), 'agent': s.get('agent'), 'status': s.get('status'), 'since': s.get('since'), 'model': s.get('model'), 'project': s.get('project'), 'updated': s.get('updated'), 'active': s.get('active'), 'turns': s.get('turns'), 'calls': s.get('calls'), 'context': s.get('context')}] -%}
+{%- endfor -%}
+{{ {'sessions': ns.sessions} | tojson }}`
+}
+
+// requestsTemplate makes one engine's last requests (familiar/<id>/ai,
+// newest first) into {"recent": [...]}, at most 12.
+func requestsTemplate(engine string) string {
+	return `{%- set ns = namespace(recent=[]) -%}
+{%- for e in (value_json.engines or []) | selectattr('name', 'eq', '` + engine + `') -%}
+{%- for r in (e.get('recent') or [])[:12] -%}
+{%- set ns.recent = ns.recent + [{'source': r.get('source'), 'model': r.get('model'), 'start': r.get('start'), 'end': r.get('end'), 'prompt_tokens': r.get('prompt_tokens'), 'cached_tokens': r.get('cached_tokens'), 'output_tokens': r.get('output_tokens'), 'ttft_s': r.get('ttft_s'), 'prefill_tok_s': r.get('prefill_tok_s'), 'decode_tok_s': r.get('decode_tok_s'), 'cache_hit': r.get('cache_hit'), 'finish': r.get('finish'), 'effort': r.get('effort'), 'status': r.get('status'), 'incomplete': r.get('incomplete', false)}] -%}
+{%- endfor -%}
+{%- endfor -%}
+{{ {'recent': ns.recent} | tojson }}`
 }
 
 // aiLine is the menu's one line about the model servers: what the busiest

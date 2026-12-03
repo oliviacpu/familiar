@@ -1,7 +1,6 @@
 package ai
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"strconv"
@@ -32,37 +31,37 @@ type routerAnswer struct {
 	Recent []routerCall `json:"recent"`
 }
 
-// routerCall is one call in /router/state, the parts Familiar uses. Its
-// client, path and error text aren't read; of the fallback and the error,
-// only whether there was one.
+// routerCall is one call in /router/state, the parts Familiar uses: what
+// calls.go publishes, clipped there. The fields added for that are read
+// leniently (text, number), so a change to one never stops the rest being
+// read. Of the reply, only its character counts (out) are there.
 type routerCall struct {
-	ID       *float64 `json:"id"`
-	Start    *float64 `json:"start"` // epoch milliseconds, its clock
-	Host     string   `json:"host"`
-	Model    *string  `json:"model"`
-	Effort   *string  `json:"effort"`
-	Fallback given    `json:"fallback"`
-	Status   *float64 `json:"status"`
-	First    *float64 `json:"first"`
-	End      *float64 `json:"end"`
-	Error    given    `json:"error"`
-	Finish   *string  `json:"finish"`
-	Usage    *struct {
+	ID        *float64 `json:"id"`
+	Start     *float64 `json:"start"` // epoch milliseconds, its clock
+	Host      string   `json:"host"`
+	Model     *string  `json:"model"`
+	Effort    *string  `json:"effort"`
+	Fallback  text     `json:"fallback"`
+	Status    *float64 `json:"status"`
+	First     *float64 `json:"first"`
+	End       *float64 `json:"end"`
+	Error     text     `json:"error"`
+	Finish    *string  `json:"finish"`
+	Method    text     `json:"method"`
+	Path      text     `json:"path"`
+	Agent     text     `json:"agent"`
+	Requested text     `json:"requested"`
+	Events    number   `json:"events"`
+	Bytes     number   `json:"bytes"`
+	Sampled   text     `json:"sampled"`
+	Out       replyOut `json:"out"`
+	Usage     *struct {
 		Prompt   *float64 `json:"prompt"` // cached ones included
 		Cached   *float64 `json:"cached"`
 		Output   *float64 `json:"output"`
 		PromptMs *float64 `json:"promptMs"`
 		DecodeMs *float64 `json:"decodeMs"`
 	} `json:"usage"` // with LocalAI's request timings; null until the reply reports any
-}
-
-// given is whether a field was there and not null. The decoder skips what
-// it holds, so a call's error text and fallback are never kept.
-type given bool
-
-func (g *given) UnmarshalJSON(b []byte) error {
-	*g = given(string(bytes.TrimSpace(b)) != "null")
-	return nil
 }
 
 func (q routerCall) id() int64 {
@@ -73,7 +72,7 @@ func (q routerCall) id() int64 {
 }
 
 func (q routerCall) failed() bool {
-	return bool(q.Error) || (q.Status != nil && *q.Status >= 400)
+	return q.Error.set || (q.Status != nil && *q.Status >= 400)
 }
 
 // routerTrack is what's kept between reads of the router.
@@ -110,6 +109,7 @@ func (c *Collector) refreshRouter(ctx context.Context, e *engine, onLive func(Li
 	if c.isNotRouter(e.cfg) {
 		rv.Note = notRouter
 		c.setRouter(e, rv, nil, now, onLive)
+		c.noteCalls(now, nil, nil, false)
 		return c.reprobe
 	}
 	var a routerAnswer
@@ -124,6 +124,7 @@ func (c *Collector) refreshRouter(ctx context.Context, e *engine, onLive func(Li
 	}
 	if rv.Note != "" {
 		c.setRouter(e, rv, nil, now, onLive)
+		c.noteCalls(now, nil, nil, false)
 		return c.routerIdle
 	}
 
@@ -156,7 +157,7 @@ func (c *Collector) refreshRouter(ctx context.Context, e *engine, onLive func(Li
 		if !t.primed || t.counted[id] { // what it did before Familiar started isn't counted
 			continue
 		}
-		if q.Fallback {
+		if q.Fallback.set {
 			t.fallbacks++
 		}
 		if q.failed() {
@@ -196,6 +197,7 @@ func (c *Collector) refreshRouter(ctx context.Context, e *engine, onLive func(Li
 	seen := now
 	rv.SeenAt = &seen
 	c.setRouter(e, rv, r, now, onLive)
+	c.noteCalls(now, r.calls(a.Live, maxCalls), r.calls(a.Recent, maxCalls), true)
 	if len(a.Live) > 0 {
 		return c.poll
 	}
@@ -336,7 +338,7 @@ func (r *routed) requests(keys map[string]bool, timed bool) []Request {
 func (r *routed) request(q routerCall) Request {
 	end := msTime(*q.End, r.off)
 	out := Request{Source: SourceRouter, Model: modelID(short(deref(q.Model))), Start: msTime(*q.Start, r.off), End: &end,
-		Finish: finish(deref(q.Finish)), Effort: finish(deref(q.Effort)),
+		Finish: finish(deref(q.Finish)), Effort: finish(deref(q.Effort)), Status: notOK(q.Status), API: apiOf(callPath(q.Path.s)),
 		key: "router|" + strconv.FormatInt(q.id(), 10) + "|" + strconv.FormatFloat(*q.Start, 'f', -1, 64)}
 	if q.First != nil && *q.First >= *q.Start {
 		out.TTFT = fin(round((*q.First-*q.Start)/1000, 3))
@@ -360,6 +362,14 @@ func (r *routed) request(q routerCall) Request {
 		}
 	}
 	return out
+}
+
+// notOK is an HTTP status that isn't 2xx, or nil.
+func notOK(status *float64) *int {
+	if n := intp(status); n != nil && (*n < 200 || *n > 299) {
+		return n
+	}
+	return nil
 }
 
 // oneLine keeps a message to one short line.

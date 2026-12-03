@@ -89,7 +89,11 @@ func polystrataSlot(m *polyMetrics) *slot {
 		task = fnum(m.Totals.Requests)
 	}
 	processed := math.Max(0, read-cached)
-	return &slot{ID: ptr(0.0), IDTask: &task, Busy: busy, Cache: &cached, Processed: &processed, dec: ptr(int(decoded))}
+	sl := &slot{ID: ptr(0.0), IDTask: &task, Busy: busy, Cache: &cached, Processed: &processed, dec: ptr(int(decoded))}
+	if busy && prompt > 0 {
+		sl.NPrompt = &prompt // the prompt's size, for how far reading it has got
+	}
+	return sl
 }
 
 func fnum(p *float64) float64 {
@@ -105,6 +109,7 @@ type running struct {
 	startSeen   bool // a sample just before it was idle or another request, so start is within a poll
 	model       string
 	prompt      *int // known once writing starts
+	size        *int // the prompt's size while it's read, where the server says (sized)
 	cached      int
 	processed   int // prompt tokens read so far, cached ones included
 	decoded     int
@@ -120,6 +125,7 @@ type running struct {
 type sampler struct {
 	poll      time.Duration
 	server    string // for its note: PolyStrata, llama-server
+	sized     bool   // its slot's n_prompt_tokens is the prompt's size while it's read: PolyStrata's and llama-server's
 	live      Live
 	cur       *running
 	recent    []Request // newest first
@@ -137,7 +143,7 @@ type sampler struct {
 }
 
 func newSampler(poll time.Duration, server string) *sampler {
-	return &sampler{poll: poll, server: server, live: Live{Phase: PhaseIdle}}
+	return &sampler{poll: poll, server: server, sized: true, live: Live{Phase: PhaseIdle}}
 }
 
 func (s *sampler) busy() bool { return s.cur != nil }
@@ -189,6 +195,11 @@ func (s *sampler) observe(t time.Time, sl *slot, model string) *Request {
 		c.cached = cached // what reading found cached; a writing answer may report a stale count
 		if v := float64(read - cached); v > s.lastRead.v {
 			s.lastRead = &point{t, v}
+		}
+		// While it reads, the prompt's size, where the server says: n_prompt_tokens
+		// runs ahead of what's read then (and grows with what's written after).
+		if n := intp(sl.NPrompt); s.sized && n != nil && *n >= read && *n > 0 {
+			c.size = n
 		}
 	}
 	c.processed = max(c.processed, read)
@@ -355,11 +366,14 @@ func (s *sampler) end(t time.Time, incomplete bool) *Request {
 func (c *running) request() Request {
 	r := Request{Source: SourceSampled, Model: c.model, Start: c.start, Cached: ptr(c.cached), Output: ptr(c.decoded), TTFT: c.ttft,
 		Read: ptr(c.processed)}
-	if c.prompt != nil {
+	switch {
+	case c.prompt != nil:
 		r.Prompt = ptr(*c.prompt)
 		if *c.prompt > 0 {
 			r.CacheHit = fin(round(100*float64(c.cached)/float64(*c.prompt), 1))
 		}
+	case c.size != nil: // still reading: how far it has got is read_tokens of prompt_tokens
+		r.Prompt = ptr(*c.size)
 	}
 	return r
 }

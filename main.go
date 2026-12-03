@@ -415,7 +415,7 @@ func cmdTemps() error {
 		fmt.Printf("  %-40s %6.1f °C%s\n", t.SensorKey, t.Temperature, mark)
 	}
 	printPlatformTemps()
-	if _, driverTemp := readGPU(ctx); driverTemp != nil {
+	if driverTemp := readGPU(ctx).Temp; driverTemp != nil {
 		fmt.Printf("GPU temperature reported: %.1f °C (from the GPU driver or SMC, used instead of the sensors above).\n", *driverTemp)
 	} else if gpu == nil {
 		fmt.Println("No sensor counted as the GPU.")

@@ -41,14 +41,201 @@ func deref(p *float64) any {
 }
 
 func TestParseNvidiaSMI(t *testing.T) {
-	u, temp := parseNvidiaSMI("7, 43\n")
-	eq(t, "util", u, 7)
-	eq(t, "temp", temp, 43)
-	u, temp = parseNvidiaSMI("12, 50\n88, 61\n") // two GPUs: busiest and hottest
-	eq(t, "util", u, 88)
-	eq(t, "temp", temp, 61)
-	if u, temp = parseNvidiaSMI("NVIDIA-SMI has failed\n"); u != nil || temp != nil {
-		t.Errorf("error text should give nothing, got %v %v", deref(u), deref(temp))
+	g := parseNvidiaSMI("7, 43\n")
+	eq(t, "util", g.Util, 7)
+	eq(t, "temp", g.Temp, 43)
+	g = parseNvidiaSMI("12, 50\n88, 61\n") // two GPUs: busiest and hottest
+	eq(t, "util", g.Util, 88)
+	eq(t, "temp", g.Temp, 61)
+	if g = parseNvidiaSMI("NVIDIA-SMI has failed\n"); g.Util != nil || g.Temp != nil {
+		t.Errorf("error text should give nothing, got %v %v", deref(g.Util), deref(g.Temp))
+	}
+}
+
+func TestParseNvidiaSMIMemoryAndPower(t *testing.T) {
+	g := parseNvidiaSMI("31, 52, 9876, 12282, 118.47\r\n") // rgb's 4070, as Windows ends lines
+	eq(t, "util", g.Util, 31)
+	eq(t, "temp", g.Temp, 52)
+	eq(t, "memory used", g.MemUsed, 9876)
+	eq(t, "memory total", g.MemTotal, 12282)
+	eq(t, "power", g.Power, 118.47)
+
+	// Two GPUs: memory and power add up.
+	g = parseNvidiaSMI("10, 40, 1000, 8192, 50.5\n90, 70, 3000, 8192, 200\n")
+	eq(t, "util", g.Util, 90)
+	eq(t, "memory used", g.MemUsed, 4000)
+	eq(t, "memory total", g.MemTotal, 16384)
+	eq(t, "power", g.Power, 250.5)
+
+	// A driver that can't measure power says [N/A]; NaN would make the state unsendable as JSON.
+	g = parseNvidiaSMI("5, 45, 2048, 8192, [N/A]\n")
+	eq(t, "memory used", g.MemUsed, 2048)
+	if g.Power != nil {
+		t.Errorf("[N/A] power = %v, want nil", *g.Power)
+	}
+	g = parseNvidiaSMI("5, 45, NaN, 8192, Inf\n")
+	if g.MemUsed != nil || g.Power != nil {
+		t.Errorf("NaN/Inf: memory %v, power %v, want nil", deref(g.MemUsed), deref(g.Power))
+	}
+	eq(t, "memory total next to NaN", g.MemTotal, 8192)
+
+	// The old two-field answer still reads, with nothing more.
+	if g = parseNvidiaSMI("7, 43\n"); g.MemUsed != nil || g.MemTotal != nil || g.Power != nil {
+		t.Errorf("two fields gave memory or power: %+v", g)
+	}
+}
+
+func TestParseNvidiaApps(t *testing.T) {
+	names := func(ps []GPUProcess) []string {
+		var out []string
+		for _, p := range ps {
+			out = append(out, p.Name)
+		}
+		return out
+	}
+
+	// Paths become base names, Windows' and Linux's alike, and the most memory comes first.
+	ps := parseNvidiaApps("/usr/local/bin/ollama, 5120\n" +
+		`C:\Users\olivia\llama.cpp\llama-server.exe, 9000` + "\r\n" +
+		"python3, 300\n")
+	want := []GPUProcess{{"llama-server.exe", 9000}, {"ollama", 5120}, {"python3", 300}}
+	if !reflect.DeepEqual(ps, want) {
+		t.Fatalf("got %+v, want %+v", ps, want)
+	}
+	for _, p := range ps {
+		if strings.ContainsAny(p.Name, `/\`) || strings.Contains(p.Name, "olivia") {
+			t.Errorf("%q keeps part of its path", p.Name)
+		}
+	}
+	if b, _ := json.Marshal(ps[0]); string(b) != `{"name":"llama-server.exe","memory_mib":9000}` {
+		t.Errorf("JSON: %s", b)
+	}
+
+	// Inside a container nvidia-smi can't name the host's processes: those
+	// are left out, and with none named the list is unknown (nil), not empty.
+	ps = parseNvidiaApps("[Not Found], 4000\nollama, 1200\n[Insufficient Permissions], 10\n")
+	if want := []string{"ollama"}; !reflect.DeepEqual(names(ps), want) {
+		t.Errorf("with [Not Found]: %v, want %v", names(ps), want)
+	}
+	if ps = parseNvidiaApps("[Not Found], 4000\n[Not Found], 1200\n"); ps != nil {
+		t.Errorf("none named: %+v, want nil", ps)
+	}
+	if ps = parseNvidiaApps(""); ps == nil || len(ps) != 0 {
+		t.Errorf("no processes: %#v, want an empty list", ps)
+	}
+
+	// A process without its memory ([N/A]) is left out, and so is a name that's [N/A] or N/A.
+	ps = parseNvidiaApps(`C:\Windows\explorer.exe, [N/A]` + "\nollama.exe, 700\nN/A, 5\n[N/A], 6\n")
+	if want := []string{"ollama.exe"}; !reflect.DeepEqual(names(ps), want) {
+		t.Errorf("with [N/A]: %v, want %v", names(ps), want)
+	}
+	// rgb (Windows, WDDM) gives no process its memory, and lists every
+	// program with a window: unknown, rather than the first 12 by name.
+	var rgb []string
+	for _, n := range []string{"1Password.exe", "dwm.exe", "explorer.exe", "llama-server.exe", "Discord.exe", "steam.exe", "chrome.exe",
+		"ChatGPT.exe", "Pinokio.exe", "SearchHost.exe", "ShellHost.exe", "TextInputHost.exe", "msedgewebview2.exe", "IGCC.exe"} {
+		rgb = append(rgb, `C:\Users\someone\AppData\Local\Programs\`+n+", [N/A]")
+	}
+	if ps = parseNvidiaApps(strings.Join(rgb, "\r\n") + "\r\n"); ps != nil {
+		t.Errorf("every memory [N/A]: %v, want nil", names(ps))
+	}
+
+	// A comma in a folder's name doesn't split the line.
+	if ps = parseNvidiaApps("/opt/a,b/server, 42\n"); !reflect.DeepEqual(ps, []GPUProcess{{"server", 42}}) {
+		t.Errorf("comma in the path: %+v", ps)
+	}
+
+	// At most 12, the biggest.
+	var lines []string
+	for i := 1; i <= 20; i++ {
+		lines = append(lines, fmt.Sprintf("/home/someone/bin/worker%02d, %d", i, i*100))
+	}
+	ps = parseNvidiaApps(strings.Join(lines, "\n") + "\n")
+	if len(ps) != 12 || ps[0].Name != "worker20" || ps[11].Name != "worker09" {
+		t.Errorf("20 processes gave %d: %v", len(ps), names(ps))
+	}
+}
+
+func TestMacMemoryConversions(t *testing.T) {
+	eq(t, "pressure at 18% free", memoryPressure(18), 82)
+	eq(t, "pressure at 100% free", memoryPressure(100), 0)
+	eq(t, "pressure at 0% free", memoryPressure(0), 100)
+	if p := memoryPressure(101); p != nil {
+		t.Errorf("a level over 100 gave %v", *p)
+	}
+	for v, want := range map[uint32]string{1: "normal", 2: "warn", 4: "critical", 0: "", 3: ""} {
+		if got := pressureLevel(v); got != want {
+			t.Errorf("pressureLevel(%d) = %q, want %q", v, got, want)
+		}
+	}
+
+	// struct xsw_usage: total, avail, used (bytes), pagesize, encrypted.
+	b := make([]byte, 32)
+	binary.NativeEndian.PutUint64(b[0:], 4<<30)
+	binary.NativeEndian.PutUint64(b[8:], 1354<<20)
+	binary.NativeEndian.PutUint64(b[16:], 2875129856) // 2.68 GiB
+	binary.NativeEndian.PutUint32(b[24:], 16384)
+	binary.NativeEndian.PutUint32(b[28:], 1)
+	if s := parseSwapUsage(b); s == nil || round(*s, 2) != 2.68 {
+		t.Errorf("swap used = %v, want 2.68 GiB", deref(s))
+	}
+	if s := parseSwapUsage(b[:16]); s != nil {
+		t.Errorf("a short answer gave %v", *s)
+	}
+}
+
+func TestMachineStatsSensors(t *testing.T) {
+	cfg := withDefaults(Config{})
+	byID := func(ss []Sensor) map[string]Sensor {
+		m := map[string]Sensor{}
+		for _, s := range ss {
+			m[s.UniqueID] = s
+		}
+		return m
+	}
+	procs := []GPUProcess{{Name: "ollama", MemoryMiB: 5120}}
+	r := Reading{CPU: 1, Memory: 90, MemoryUsed: f(32.5512), MemoryTotal: f(36), MemoryPressure: f(82), PressureLevel: "normal",
+		SwapUsed: f(2.6777), GPU: f(31), GPUMemory: f(9876), GPUMemTotal: f(12282), GPUPower: f(118.47), GPUProcesses: procs}
+	s := byID(buildSensors(r, nil, cfg))
+	for id, want := range map[string]struct {
+		state any
+		unit  string
+		class string
+		attrs map[string]any
+	}{
+		"memory_used":     {32.55, "GiB", "data_size", map[string]any{"total_gib": 36.0}},
+		"memory_pressure": {82.0, "%", "", map[string]any{"level": "normal"}},
+		"swap_used":       {2.68, "GiB", "data_size", nil},
+		"gpu_memory_used": {9876.0, "MiB", "data_size", map[string]any{"total_mib": 12282.0}},
+		"gpu_power":       {118.5, "W", "power", nil},
+		"gpu":             {31.0, "%", "", map[string]any{"processes": procs}},
+	} {
+		got, ok := s[id]
+		if !ok {
+			t.Errorf("missing %s", id)
+			continue
+		}
+		if got.State != want.state || got.Unit != want.unit || got.DeviceClass != want.class || got.StateClass != "measurement" ||
+			!reflect.DeepEqual(got.Attributes, want.attrs) {
+			t.Errorf("%s = %+v, want state %v %s, class %q, attrs %v", id, got, want.state, want.unit, want.class, want.attrs)
+		}
+	}
+
+	// A machine that can't measure them (a Mac's GPU, Windows' memory pressure) gets none of them.
+	bare := byID(buildSensors(Reading{CPU: 1, GPU: f(5)}, nil, cfg))
+	for _, id := range []string{"memory_used", "memory_pressure", "swap_used", "gpu_memory_used", "gpu_power"} {
+		if _, ok := bare[id]; ok {
+			t.Errorf("%s without a reading", id)
+		}
+	}
+	if a := bare["gpu"].Attributes; a != nil {
+		t.Errorf("gpu without processes has attributes %v", a)
+	}
+
+	// None on the GPU is an empty list, which is known; nil is unknown.
+	r.GPUProcesses = []GPUProcess{}
+	if a := byID(buildSensors(r, nil, cfg))["gpu"].Attributes; !reflect.DeepEqual(a, map[string]any{"processes": []GPUProcess{}}) {
+		t.Errorf("no processes: %v", a)
 	}
 }
 

@@ -54,9 +54,9 @@ func TestParseHermes(t *testing.T) {
 		map[string]any{"id": "no-time", "updated": nil}, // no time
 	)
 	w := hermesWindows{cfg: parseHermesConfig([]byte("providers:\n  mac-mlx:\n    api: http://127.0.0.1:11430/v1\n    models:\n      Qwen3.6-35B-A3B-4bit:\n        context_length: 65536\n"))}
-	ss, err := parseHermes(out, w)
-	if err != nil || len(ss) != 2 {
-		t.Fatalf("%v %+v", err, ss)
+	ss, pending, err := parseHermes(out, w, now)
+	if err != nil || len(ss) != 2 || len(pending) != 0 {
+		t.Fatalf("%v %+v %+v", err, ss, pending)
 	}
 	s := ss[0]
 	want := Session{Harness: HarnessHermes, ID: "20261130_115900_ab12cd", Model: "Qwen3.6-35B-A3B-4bit", Origin: "127.0.0.1:11430",
@@ -64,7 +64,8 @@ func TestParseHermes(t *testing.T) {
 		Tokens:      SessionTokens{In: 36357, Out: 2633, CacheRead: 498328, Reasoning: ptr(int64(0))},
 		Context:     &Context{Window: ptr(65536), Used: ptr(38315), Fill: ptr(58.5)},
 		Compactions: 2, Compacted: &Compaction{At: ptr(now.Add(-5 * time.Minute))},
-		Last: &Call{Start: ptr(now.Add(-70 * time.Second)), End: ptr(now.Add(-time.Minute)), Prompt: ptr(38315), Output: ptr(513), Finish: "stop"}}
+		Last:   &Call{Start: ptr(now.Add(-70 * time.Second)), End: ptr(now.Add(-time.Minute)), Prompt: ptr(38315), Output: ptr(513), Finish: "stop"},
+		Status: StatusIdle, Since: ptr(now.Add(-time.Minute))}
 	if !reflect.DeepEqual(s, want) {
 		got, _ := json.Marshal(s)
 		exp, _ := json.Marshal(want)
@@ -79,10 +80,10 @@ func TestParseHermes(t *testing.T) {
 	if strings.Contains(fmt.Sprint(ss), "pw") {
 		t.Error("the server's password was kept")
 	}
-	if ss, err := parseHermes(nil, w); err != nil || ss != nil {
+	if ss, _, err := parseHermes(nil, w, now); err != nil || ss != nil {
 		t.Errorf("no rows: %v %v", ss, err)
 	}
-	if _, err := parseHermes([]byte("Error: no such table"), w); err == nil {
+	if _, _, err := parseHermes([]byte("Error: no such table"), w, now); err == nil {
 		t.Error("not JSON, and no error")
 	}
 }
@@ -186,9 +187,9 @@ func TestParseOpenCode(t *testing.T) {
 			"models": {"qwen-mac": {"modelID": "Qwen3.6-35B-A3B-4bit", "limit": {"context": 65536}}}}}}`)
 	providers := parseOpenCodeConfig(cfg)
 	noSentinel(t, "opencode.json", fmt.Sprintf("%+v", providers))
-	ss, err := parseOpenCode(out, providers)
-	if err != nil || len(ss) != 2 {
-		t.Fatalf("%v %+v", err, ss)
+	ss, pending, err := parseOpenCode(out, providers, now)
+	if err != nil || len(ss) != 2 || len(pending) != 0 {
+		t.Fatalf("%v %+v %+v", err, ss, pending)
 	}
 	s := ss[0]
 	want := Session{Harness: HarnessOpenCode, ID: "ses_main", Model: "Qwen3.6-35B-A3B-4bit", Origin: "127.0.0.1:11430", Project: "familiar",
@@ -196,7 +197,8 @@ func TestParseOpenCode(t *testing.T) {
 		Tokens:      SessionTokens{In: 19539, Out: 12405, CacheRead: 258016, CacheWrite: 10, Reasoning: ptr(int64(7))},
 		Context:     &Context{Window: ptr(65536), Used: ptr(30359), Fill: ptr(46.3)},
 		Compactions: 1, Compacted: &Compaction{At: ptr(now.Add(-30 * time.Minute))},
-		Last: &Call{Start: ptr(now.Add(-70 * time.Second)), End: ptr(now.Add(-time.Minute)), Prompt: ptr(30359), Cached: ptr(29635), Output: ptr(426), Finish: "tool-calls"}}
+		Last:   &Call{Start: ptr(now.Add(-70 * time.Second)), End: ptr(now.Add(-time.Minute)), Prompt: ptr(30359), Cached: ptr(29635), Output: ptr(426), Finish: "tool-calls"},
+		Status: StatusIdle, Since: ptr(now.Add(-time.Minute))}
 	if !reflect.DeepEqual(s, want) {
 		got, _ := json.Marshal(s)
 		exp, _ := json.Marshal(want)
@@ -244,13 +246,18 @@ func TestClaudeSettings(t *testing.T) {
 // claudeLog writes claude-local's lines for a test: a prompt, a reply in
 // two blocks (one line each, the same message id), its tool's result, the
 // reply after, and the bookkeeping lines claude-local writes between,
-// several of them carrying text.
+// several of them carrying text. The first prompt is the conversation's
+// title (firstPrompt); every other text is the sentinel.
 type claudeLog struct {
-	t    *testing.T
-	path string
-	at   time.Time
-	cwd  string // the folder claude-local ran in, on each line that has one
+	t       *testing.T
+	path    string
+	at      time.Time
+	cwd     string // the folder claude-local ran in, on each line that has one
+	prompts int
 }
+
+// firstPrompt is what claudeLog's first prompt says, and the title made of it.
+const firstPrompt, firstTitle = "Fix the flaky\n\t test   in record-crate ", "Fix the flaky test in record-crate"
 
 func (l *claudeLog) line(v map[string]any) string {
 	l.at = l.at.Add(time.Second)
@@ -268,8 +275,12 @@ func (l *claudeLog) line(v map[string]any) string {
 }
 
 func (l *claudeLog) user() string {
+	text := sentinel
+	if l.prompts++; l.prompts == 1 {
+		text = firstPrompt
+	}
 	return l.line(map[string]any{"type": "user", "sessionId": "s1", "isSidechain": false, "promptId": "p1",
-		"message": map[string]any{"role": "user", "content": sentinel}})
+		"message": map[string]any{"role": "user", "content": text}})
 }
 
 func (l *claudeLog) reply(id, stop string, in, cacheWrite, cacheRead, out int, sidechain bool) string {
@@ -344,9 +355,9 @@ func TestClaudeTail(t *testing.T) {
 		return onlySession(t, ss, "s1")
 	}
 
-	l.append(l.user() + l.noise() + l.reply("msg_1", "tool_use", 1000, 500, 0, 40, false) + l.tool())
+	l.append(l.user() + l.noise() + l.reply("msg_1", "tool_use", 1000, 500, 0, 40, false) + l.tool() + l.user())
 	s := read()
-	if s.Calls != 1 || s.Turns != 0 || s.Tokens != (SessionTokens{In: 1000, CacheWrite: 500, Out: 40}) || s.Model != "qwen3.6:35b-mlx" ||
+	if s.Calls != 1 || s.Turns != 0 || s.Tokens != (SessionTokens{In: 1000, CacheWrite: 500, Out: 40}) || s.Model != "qwen3.6:35b-mlx" || s.Title != firstTitle ||
 		s.Project != "record-crate" || s.Origin != "127.0.0.1:11430" || s.Subagent ||
 		*s.Context.Used != 1500 || *s.Context.Fill != 2.3 || s.Last.Finish != "tool_use" {
 		t.Fatalf("first read: %+v %+v %+v", s, s.Context, s.Last)
@@ -618,9 +629,151 @@ func TestSessions(t *testing.T) {
 	if s = r.read(context.Background(), now); len(s.Harnesses) != 4 || s.Harnesses[3].Name != HarnessCodexLocal || s.Harnesses[3].Recent != 0 || s.Harnesses[3].Error != "" {
 		t.Errorf("codex-local: %+v", s.Harnesses)
 	}
-	if want := []string{"state.db", "state.db", "opencode.db"}; !reflect.DeepEqual(calls[:3], want) {
+	// The first read asks Hermes for its sessions and then its turns; each read asks OpenCode, locked, for its sessions only.
+	locked := 0
+	for _, c := range calls {
+		if c == "opencode.db" {
+			locked++
+		}
+	}
+	if want := []string{"state.db", "state.db"}; !reflect.DeepEqual(calls[:2], want) || locked != 5 {
 		t.Errorf("queries: %v", calls)
 	}
+}
+
+// Turns that can't be read leave the sessions as read: the harness isn't
+// marked unreadable, and why is logged once.
+func TestSessionsWithoutTurns(t *testing.T) {
+	st, r, logs := fakeStores(t)
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	failing := true
+	r.query = func(_ context.Context, db, sql string) ([]byte, error) {
+		if strings.Contains(sql, "LIMIT 80") { // the turns
+			if failing {
+				return nil, &sqliteError{public: filepath.Base(db) + ": database is locked", detail: filepath.Base(db) + ": database is locked (5)"}
+			}
+			return nil, nil
+		}
+		if db == st.openCodeDB {
+			return sqliteJSON(t, map[string]any{"id": "o1", "updated": float64(now.Add(-time.Minute).UnixMilli())}), nil
+		}
+		return sqliteJSON(t, map[string]any{"id": "h1", "updated": float64(now.Add(-time.Minute).Unix())}), nil
+	}
+	for _, db := range []string{st.hermesDB, st.openCodeDB} {
+		if err := os.WriteFile(db, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		s := r.read(context.Background(), now)
+		if len(s.Harnesses) != 2 || len(s.Sessions) == 0 {
+			t.Fatalf("read: %+v", s)
+		}
+		for _, h := range s.Harnesses {
+			if h.Error != "" || h.Recent == 0 {
+				t.Errorf("%s: %+v", h.Name, h)
+			}
+		}
+	}
+	if len(*logs) != 2 || !strings.Contains((*logs)[0], "hermes's turns: state.db: database is locked (5)") ||
+		!strings.Contains((*logs)[1], "opencode's turns: opencode.db: database is locked (5)") {
+		t.Errorf("logged: %q", *logs)
+	}
+	failing = false
+	r.read(context.Background(), now)
+	failing = true
+	r.read(context.Background(), now)
+	if len(*logs) != 4 {
+		t.Errorf("logged again once read: %q", *logs)
+	}
+}
+
+// A SQLite store whose database and write-ahead log have the same times and
+// sizes as when it was last asked isn't asked again: its answers are kept,
+// and what each session is doing is worked out again from them. A change to
+// either file, a file still being written when it was asked, a query that
+// failed and five minutes passing each ask it again.
+func TestSessionsSkipUnchangedStores(t *testing.T) {
+	st, r, _ := fakeStores(t)
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	still := now.Add(-time.Hour) // when the store's files last changed
+	wall := still.Add(time.Minute)
+	r.clock = func() time.Time { return wall }
+	var asked []string
+	fail := false
+	r.query = func(_ context.Context, db, sql string) ([]byte, error) {
+		what := "sessions"
+		if strings.Contains(sql, "LIMIT 80") {
+			what = "turns"
+		}
+		asked = append(asked, what)
+		if fail {
+			return nil, errors.New("state.db: database is locked")
+		}
+		if what == "turns" {
+			return nil, nil
+		}
+		return sqliteJSON(t, map[string]any{"id": "h1", "updated": float64(now.Add(-12 * time.Minute).Unix()), "tail_role": "user",
+			"tail_at": float64(now.Add(-12 * time.Minute).Unix())}), nil
+	}
+	write := func(p string, data string, at time.Time) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(at time.Time, want ...string) *Sessions {
+		t.Helper()
+		asked = nil
+		s := r.read(context.Background(), at)
+		if !reflect.DeepEqual(asked, want) && !(len(asked) == 0 && len(want) == 0) {
+			t.Errorf("at %v: asked %v, want %v", at.Sub(now), asked, want)
+		}
+		return s
+	}
+	write(st.hermesDB, "db", still)
+	read(now, "sessions", "turns")
+	s := read(now.Add(3 * time.Second))
+	if len(s.Sessions) != 1 || s.Sessions[0].Status != StatusWaiting || !s.Sessions[0].Active {
+		t.Errorf("from the kept answers: %+v", s.Sessions)
+	}
+	if s := read(now.Add(4 * time.Minute)); s.Sessions[0].Status != StatusStale || s.Sessions[0].Active {
+		t.Errorf("worked out again 4 minutes on: %+v", s.Sessions)
+	}
+	read(now.Add(5*time.Minute), "sessions", "turns") // five minutes after it was asked
+	read(now.Add(5*time.Minute + 3*time.Second))
+
+	// Its write-ahead log appears, grows, or changes in place; the database changes.
+	write(st.hermesDB+"-wal", "w", still)
+	read(now.Add(6*time.Minute), "sessions", "turns")
+	read(now.Add(6*time.Minute + 3*time.Second))
+	write(st.hermesDB+"-wal", "wal", still)
+	read(now.Add(7*time.Minute), "sessions", "turns")
+	write(st.hermesDB+"-wal", "WAL", still.Add(time.Second))
+	read(now.Add(7*time.Minute+3*time.Second), "sessions", "turns")
+	write(st.hermesDB, "db2", still.Add(time.Second))
+	read(now.Add(7*time.Minute+6*time.Second), "sessions", "turns")
+	read(now.Add(7*time.Minute + 9*time.Second))
+
+	// Written a moment before it was asked: asked again, until it has been still for 2 seconds.
+	write(st.hermesDB, "db3", wall.Add(-time.Second))
+	read(now.Add(8*time.Minute), "sessions", "turns")
+	read(now.Add(8*time.Minute+3*time.Second), "sessions", "turns")
+	wall = wall.Add(5 * time.Second)
+	read(now.Add(8*time.Minute+6*time.Second), "sessions", "turns")
+	read(now.Add(8*time.Minute + 9*time.Second))
+
+	// A query that failed is asked again.
+	write(st.hermesDB, "db4", still)
+	fail = true
+	read(now.Add(9*time.Minute), "sessions")
+	read(now.Add(9*time.Minute+3*time.Second), "sessions")
+	fail = false
+	read(now.Add(9*time.Minute+6*time.Second), "sessions", "turns")
+	read(now.Add(9*time.Minute + 9*time.Second))
 }
 
 // The Collector reads the conversations in the background with Run, and on

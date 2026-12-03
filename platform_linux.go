@@ -30,17 +30,23 @@ func runQuiet(ctx context.Context, name string, args ...string) (string, error) 
 
 // readGPU asks NVIDIA's tool, which the NVIDIA container runtime puts in the
 // container. Without it there's no GPU reading.
-func readGPU(ctx context.Context) (util, temp *float64) {
+func readGPU(ctx context.Context) gpuReading {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := runQuiet(ctx, "nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits")
+	out, err := runQuiet(ctx, "nvidia-smi", nvidiaQuery, nvidiaFormat)
 	if err != nil {
-		return nil, nil
+		return gpuReading{}
 	}
-	return parseNvidiaSMI(out)
+	g := parseNvidiaSMI(out)
+	if g.Util != nil {
+		g.Processes = readNvidiaApps(ctx, "nvidia-smi")
+	}
+	return g
 }
 
 func readBattery(context.Context) (*float64, *bool) { return nil, nil }
+
+func readPressureAndSwap() (*float64, string, *float64) { return nil, "", nil } // macOS only
 
 //go:embed icons/tray.png
 var iconTray []byte // panels don't tint icons, so it's violet like the Windows one

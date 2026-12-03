@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -91,8 +92,9 @@ func TestAISensors(t *testing.T) {
 	}
 	want := []string{"ai_front", "ai_front_busy", "ai_front_model", "ai_front_model_size", "ai_front_context", "ai_front_context_used",
 		"ai_front_context_fill", "ai_front_prefill_speed", "ai_front_decode_speed", "ai_front_first_token", "ai_front_cache_hit",
-		"ai_front_prompt_tokens", "ai_front_output_tokens", "ai_front_requests",
-		"ai_router", "ai_router_calls_live", "ai_router_hosts_down", "ai_router_calls", "ai_router_fallbacks", "ai_router_errors", "ai_router_first_token"}
+		"ai_front_prompt_tokens", "ai_front_output_tokens", "ai_front_requests", "ai_front_detail",
+		"ai_router", "ai_router_calls_live", "ai_router_hosts_down", "ai_router_calls", "ai_router_fallbacks", "ai_router_errors", "ai_router_first_token",
+		"ai_router_detail"}
 	for _, id := range want {
 		if _, ok := got[id]; !ok {
 			t.Errorf("missing %s", id)
@@ -135,6 +137,8 @@ func TestAISensors(t *testing.T) {
 		"ai_router_errors":       {"Router errors", "sensor", "calls", "", "total_increasing", int64(1)},
 		"ai_router_hosts_down":   {"Router hosts down", "sensor", "", "", "measurement", 1},
 		"ai_router_first_token":  {"Router first token", "sensor", "s", "duration", "measurement", 1.2},
+		"ai_front_detail":        {"AI Model front detail", "sensor", "requests", "", "", 1},
+		"ai_router_detail":       {"AI router detail", "sensor", "calls", "", "", 0},
 	} {
 		s := got[id]
 		if (spec{s.Name, s.Type, s.Unit, s.DeviceClass, s.StateClass, s.State}) != w {
@@ -191,13 +195,13 @@ func TestAISensorsByKind(t *testing.T) {
 	// llama-server keeps no count of requests, and Ollama says nothing live.
 	llama := func(id string) []string {
 		var out []string
-		for _, s := range []string{"", "_busy", "_model", "_model_size", "_context", "_context_used", "_context_fill", "_prefill_speed",
+		for _, s := range []string{"", "_detail", "_busy", "_model", "_model_size", "_context", "_context_used", "_context_fill", "_prefill_speed",
 			"_decode_speed", "_first_token", "_cache_hit", "_prompt_tokens", "_output_tokens"} {
 			out = append(out, id+s)
 		}
 		return out
 	}
-	want := append(append([]string{"ai_ollama", "ai_ollama_model", "ai_ollama_model_size", "ai_ollama_context"}, llama("ai_hermes")...), llama("ai_gemma")...)
+	want := append(append([]string{"ai_ollama", "ai_ollama_detail", "ai_ollama_model", "ai_ollama_model_size", "ai_ollama_context"}, llama("ai_hermes")...), llama("ai_gemma")...)
 	if len(got) != len(want) {
 		t.Errorf("got %v, want %v", ids(aiSensors(&ai.Snapshot{Engines: []ai.Engine{ollama, hermes, gemma}})), want)
 	}
@@ -238,14 +242,24 @@ func TestAISensorsByKind(t *testing.T) {
 		t.Errorf("a prefill speed nobody measured: %+v", s)
 	}
 
-	// Off: the status (and what's still known); everything else unknown, never busy.
+	// Off: the status (and what's still known: its last requests); everything else unknown, never busy.
 	got = byID(aiSensors(&ai.Snapshot{Engines: []ai.Engine{{Name: "gemma", Kind: ai.KindLlama, State: ai.StateOff, Note: "not answering"}}}))
-	if len(got) != 13 || got["ai_gemma"].State != "off" || got["ai_gemma"].Attributes["error"] != "not answering" {
+	if len(got) != 14 || got["ai_gemma"].State != "off" || got["ai_gemma"].Attributes["error"] != "not answering" || got["ai_gemma_detail"].State != 0 {
 		t.Errorf("off: %+v", got)
 	}
 	for id, s := range got {
-		if id != "ai_gemma" && s.State != nil {
+		if id != "ai_gemma" && id != "ai_gemma_detail" && s.State != nil {
 			t.Errorf("off: %s = %v", id, s.State)
+		}
+	}
+	// Every engine has its requests in detail, Ollama and llama-server too.
+	for _, e := range []string{"ollama", "hermes", "gemma"} {
+		s := got["ai_"+e+"_detail"]
+		if e != "gemma" {
+			s = byID(aiSensors(&ai.Snapshot{Engines: []ai.Engine{ollama, hermes}}))["ai_"+e+"_detail"]
+		}
+		if s.AttrTopic != "ai" || !strings.Contains(s.AttrTemplate, "selectattr('name', 'eq', '"+e+"')") || s.Attributes != nil {
+			t.Errorf("%s's detail: %+v", e, s)
 		}
 	}
 
@@ -346,7 +360,9 @@ func aiSessions(state string) *ai.Sessions {
 			Context: &ai.Context{Window: ip(65536), Used: ip(38315), Fill: f(58.46)}},
 		{Name: ai.HarnessOpenCode, Recent: 3},
 		{Name: ai.HarnessClaudeLocal, Active: 1, Recent: 1, Session: "c1", Model: "bonsai-2.5-27b", Context: &ai.Context{Used: ip(28707)}},
-	}, Sessions: []ai.Session{{Harness: ai.HarnessHermes, ID: "h1", Updated: at, Active: true}}}
+	}, Sessions: []ai.Session{{Harness: ai.HarnessHermes, ID: "h1-sub", Subagent: true, Updated: at, Active: true, Status: ai.StatusWaiting},
+		{Harness: ai.HarnessHermes, ID: "h1", Title: "Plan the release", Updated: at, Active: true, Status: ai.StatusGenerating},
+		{Harness: ai.HarnessClaudeLocal, ID: "c0", Updated: at.Add(-time.Hour), Status: ai.StatusIdle}}}
 	switch state {
 	case "idle":
 		s.Harnesses[0] = ai.Harness{Name: ai.HarnessHermes, Recent: 23}
@@ -356,15 +372,19 @@ func aiSessions(state string) *ai.Sessions {
 	return s
 }
 
-// Each harness whose store is here gets its sessions sensor, and its
-// latest active session's context while it has one; one whose store can't
-// be read is unknown, with why.
+// Each harness whose store is here gets its sessions sensor, its latest
+// active session's context while it has one, and what its latest session
+// (subagents apart) is doing; one whose store can't be read is unknown,
+// with why.
 func TestHarnessSensors(t *testing.T) {
 	ss := harnessSensors(aiSessions("busy"))
 	got := byID(ss)
-	want := []string{"ai_harness_hermes_sessions", "ai_harness_hermes_context_used", "ai_harness_hermes_context_fill",
-		"ai_harness_opencode_sessions", "ai_harness_opencode_context_used", "ai_harness_opencode_context_fill",
-		"ai_harness_claude_local_sessions", "ai_harness_claude_local_context_used", "ai_harness_claude_local_context_fill"}
+	want := []string{"ai_harness_hermes_sessions", "ai_harness_hermes_context_used", "ai_harness_hermes_context_fill", "ai_harness_hermes_status",
+		"ai_harness_hermes_detail",
+		"ai_harness_opencode_sessions", "ai_harness_opencode_context_used", "ai_harness_opencode_context_fill", "ai_harness_opencode_status",
+		"ai_harness_opencode_detail",
+		"ai_harness_claude_local_sessions", "ai_harness_claude_local_context_used", "ai_harness_claude_local_context_fill", "ai_harness_claude_local_status",
+		"ai_harness_claude_local_detail"}
 	if len(got) != len(want) || len(ss) != len(want) {
 		t.Errorf("%d sensors: %+v", len(ss), got)
 	}
@@ -386,6 +406,11 @@ func TestHarnessSensors(t *testing.T) {
 		"ai_harness_claude_local_context_used": {"claude-local context used", "tokens", "measurement", "mdi:text-box", 28707},
 		"ai_harness_opencode_context_used":     {"OpenCode context used", "tokens", "measurement", "mdi:text-box", nil},
 		"ai_harness_claude_local_context_fill": {"claude-local context fill", "%", "measurement", "mdi:gauge", nil},
+		"ai_harness_hermes_status":             {"Hermes status", "", "", "mdi:forum-outline", "generating"},
+		"ai_harness_opencode_status":           {"OpenCode status", "", "", "mdi:forum-outline", nil},
+		"ai_harness_claude_local_status":       {"claude-local status", "", "", "mdi:forum-outline", "idle"},
+		"ai_harness_hermes_detail":             {"AI Hermes sessions detail", "sessions", "", "mdi:format-list-bulleted", 2},
+		"ai_harness_claude_local_detail":       {"AI claude-local sessions detail", "sessions", "", "mdi:format-list-bulleted", 1},
 	} {
 		s := got[id]
 		if (spec{s.Name, s.Unit, s.StateClass, s.Icon, s.State}) != w || s.Type != "sensor" || !haID.MatchString(id) {
@@ -401,9 +426,21 @@ func TestHarnessSensors(t *testing.T) {
 	if _, ok := got["ai_harness_claude_local_context_used"].Attributes["window"]; ok {
 		t.Error("a window nobody set")
 	}
+	// The status is an enum with no attributes; the detail has the sessions.
+	for _, h := range []string{"hermes", "opencode", "claude_local"} {
+		st, d := got["ai_harness_"+h+"_status"], got["ai_harness_"+h+"_detail"]
+		if !reflect.DeepEqual(st.Options, []string{"generating", "waiting", "tools", "idle", "stale"}) || st.Attributes != nil || st.AttrTopic != "" ||
+			d.AttrTopic != "ai/sessions" || !strings.Contains(d.AttrTemplate, "selectattr('harness', 'eq', '"+h+"')") || d.Attributes != nil {
+			t.Errorf("%s: status %+v, detail %+v", h, st, d)
+		}
+		if s, ok := st.State.(string); ok && !slices.Contains(st.Options, s) {
+			t.Errorf("%s: status %q isn't an option", h, s)
+		}
+	}
 
 	got = byID(harnessSensors(aiSessions("error")))
-	if s := got["ai_harness_opencode_sessions"]; s.State != nil || s.Attributes["error"] != "opencode.db: database is locked" {
+	if s := got["ai_harness_opencode_sessions"]; s.State != nil || s.Attributes["error"] != "opencode.db: database is locked" ||
+		got["ai_harness_opencode_status"].State != nil || got["ai_harness_opencode_detail"].State != nil {
 		t.Errorf("unreadable: %+v", s)
 	}
 	got = byID(harnessSensors(aiSessions("idle")))
@@ -417,14 +454,14 @@ func TestHarnessSensors(t *testing.T) {
 	// In the reading, after the engines', and with the same look whatever the state.
 	r := Reading{CPU: 1, AI: aiSnap("idle"), AISessions: aiSessions("busy")}
 	all := buildSensors(r, nil, withDefaults(Config{}))
-	if last := all[len(all)-1]; last.UniqueID != "ai_harness_claude_local_context_fill" {
+	if last := all[len(all)-1]; last.UniqueID != "ai_harness_claude_local_detail" {
 		t.Errorf("last sensor: %s", last.UniqueID)
 	}
-	type look struct{ name, icon, unit, stateClass string }
+	type look struct{ name, icon, unit, stateClass, attrTopic, attrTemplate, options string }
 	first := map[string]look{}
 	for _, st := range []string{"busy", "idle", "error"} {
 		for _, s := range harnessSensors(aiSessions(st)) {
-			l := look{s.Name, s.Icon, s.Unit, s.StateClass}
+			l := look{s.Name, s.Icon, s.Unit, s.StateClass, s.AttrTopic, s.AttrTemplate, strings.Join(s.Options, ",")}
 			if was, ok := first[s.UniqueID]; ok && was != l {
 				t.Errorf("%s in %s: %+v, was %+v", s.UniqueID, st, l, was)
 			}

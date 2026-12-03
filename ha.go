@@ -35,6 +35,19 @@ type Sensor struct {
 	Unit           string         `json:"unit_of_measurement,omitempty"`
 	StateClass     string         `json:"state_class,omitempty"`
 	EntityCategory string         `json:"entity_category,omitempty"`
+
+	// AttrTopic gives an MQTT sensor its attributes from another topic of
+	// this computer's, familiar/<device_id>/<AttrTopic>, through the
+	// AttrTemplate (a Jinja template that renders a JSON object), instead of
+	// from Attributes in the state. Only for a sensor that never has
+	// Attributes; the webhook has no topics, and leaves them out.
+	AttrTopic    string `json:"-"`
+	AttrTemplate string `json:"-"`
+
+	// Options makes an MQTT sensor an enum (device_class enum), whose state
+	// is one of them or unknown. The webhook leaves them out, and with them
+	// the device class.
+	Options []string `json:"-"`
 }
 
 type update struct {

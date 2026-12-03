@@ -239,8 +239,7 @@ func (f *fakeSwap) backend(w http.ResponseWriter, path string) {
 				"live":   live, "requests": p.records, "requests_kept": len(p.records),
 				"totals": map[string]any{"since": float64(f.clk.Now().Add(f.skew).UnixNano())/1e9 - 3600, "requests": p.finished,
 					"prompt_tokens": 140000, "reused": 80000, "output_tokens": 9000, "prompt_ms": 80000, "decode_ms": 150000},
-				"conversation_cache": map[string]any{"entries": 3, "tokens": 50000},
-				"time":               float64(f.clk.Now().Add(f.skew+f.jitter).UnixNano()) / 1e9})
+				"time": float64(f.clk.Now().Add(f.skew+f.jitter).UnixNano()) / 1e9})
 		}
 	case frontLlama:
 		switch path {
