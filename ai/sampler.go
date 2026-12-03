@@ -119,7 +119,21 @@ type running struct {
 	decLast     *point
 	grown       counters // the engine's counters' growth over it (llama-server)
 	counted     bool
+	restored    int // tokens that came back from a cache but were reported as read (maxReadTPS)
 }
+
+// A conversation restored from an engine's RAM cache can come back counted as
+// read, not cached: on 2026-12-03 rgb's PolyStrata put a 44,429-token prefix
+// into its read count within a second, and the live reading speed showed
+// 44,941 tok/s falling to 5,505, where the engine's own timings said 519.6.
+// Nothing here reads faster than maxReadTPS, so a step of at least minRestore
+// tokens at a faster rate is a restore: counted as cached, and the reading
+// speed starts after it. llama-server's 4,096-token steps stay under
+// minRestore. (ai-dash's L-RGB-6, LocalAI cdf6ee7.)
+const (
+	maxReadTPS = 10_000
+	minRestore = 12_000
+)
 
 // sampler follows one engine.
 type sampler struct {
@@ -192,8 +206,14 @@ func (s *sampler) observe(t time.Time, sl *slot, model string) *Request {
 	c := s.cur
 	c.last = t
 	if decoded == 0 {
-		c.cached = cached // what reading found cached; a writing answer may report a stale count
-		if v := float64(read - cached); v > s.lastRead.v {
+		if step := float64(read-cached-c.restored) - s.lastRead.v; step >= minRestore &&
+			step/math.Max(t.Sub(s.lastRead.t).Seconds(), 0.001) > maxReadTPS {
+			c.restored += int(step)
+			s.firstRead = &point{t, s.lastRead.v}
+			s.lastRead = s.firstRead
+		}
+		c.cached = cached + c.restored // what reading found cached; a writing answer may report a stale count
+		if v := float64(read - cached - c.restored); v > s.lastRead.v {
 			s.lastRead = &point{t, v}
 		}
 		// While it reads, the prompt's size, where the server says: n_prompt_tokens
