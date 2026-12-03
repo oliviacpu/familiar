@@ -35,7 +35,11 @@ jobs:
 
   macos:
     needs: test
-    runs-on: macos-latest
+    # GitHub's macOS arm64 runners queue for capacity, and twice on 2026-12-03 gave up on a release build after
+    # 15 minutes. Pushes and manual runs go to the runner the MACOS_RUNNER variable names, as runs-on JSON (the
+    # Mac's own: ["self-hosted", "macOS", "familiar"]); without it, GitHub's. Pull requests always run on GitHub's,
+    # so code from a fork never runs on the Mac (outside contributors' runs also wait for approval).
+    runs-on: ${{ github.event_name != 'pull_request' && vars.MACOS_RUNNER && fromJSON(vars.MACOS_RUNNER) || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -45,7 +49,7 @@ jobs:
       - name: Build for Apple silicon and Intel, then join them
         run: |
           flags="-s -w -X main.version=$VERSION"
-          CGO_ENABLED=1 GOARCH=arm64 go build -trimpath -ldflags "$flags" -o dist/familiar-arm64 .
+          CGO_ENABLED=1 GOARCH=arm64 CC="clang -arch arm64" go build -trimpath -ldflags "$flags" -o dist/familiar-arm64 .
           CGO_ENABLED=1 GOARCH=amd64 CC="clang -arch x86_64" go build -trimpath -ldflags "$flags" -o dist/familiar-amd64 .
           lipo -create -output dist/familiar-macos dist/familiar-arm64 dist/familiar-amd64
           codesign --force --sign - dist/familiar-macos   # ad-hoc signature; Apple silicon won't run unsigned code
