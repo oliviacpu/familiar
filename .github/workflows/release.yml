@@ -149,6 +149,15 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+        # Installed copies update from the release GitHub calls latest, which by default is the last one published.
+        # Two pushes close together can finish in either order (2026-12-04: 0.2.26 finished two minutes after 0.2.27
+        # and became latest), so a release is marked latest only if it's the highest version there is.
         run: |
           gh release create "v$VERSION" dist/* --title "familiar $VERSION" --target "$GITHUB_SHA" \
-            --notes "$(git log -1 --format=%B)"
+            --notes "$(git log -1 --format=%B)" --latest=false
+          highest=$(gh release list --limit 100 --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName' | sort -V | tail -1)
+          if [ "$highest" = "v$VERSION" ]; then
+            gh release edit "v$VERSION" --latest
+          else
+            echo "v$VERSION isn't the highest release ($highest is), so it isn't marked latest"
+          fi
