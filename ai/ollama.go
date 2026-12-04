@@ -38,8 +38,10 @@ const answeredFor = 30 * time.Second
 // and every model it has (/api/tags) once a minute. Ollama reports no speeds,
 // and nothing while it works: each call it finishes moves the model's
 // expires_at to that call's end plus its keep-alive. So an expiry later than
-// the last read's is a call answered since, which onLive hears (Answered, to
-// send the snapshot now), and Ollama is read at the busy pace for a while.
+// the last read's is a call answered since, and so is a model loaded since
+// the last read (Ollama loads one only to serve a call, and most of Home
+// Assistant's find it unloaded). onLive hears it (Answered, to send the
+// snapshot now), and Ollama is read at the busy pace for a while.
 func (c *Collector) refreshOllama(ctx context.Context, e *engine, now time.Time, v *Engine) (time.Duration, error) {
 	status, body, err := e.cl.get(ctx, "/api/ps", "")
 	if err != nil {
@@ -86,7 +88,8 @@ func (c *Collector) refreshOllama(ctx context.Context, e *engine, now time.Time,
 			continue
 		}
 		expires[m.Name] = t
-		if was, ok := st.expires[m.Name]; ok && t.After(was.Add(500*time.Millisecond)) {
+		was, ok := st.expires[m.Name]
+		if (ok && t.After(was.Add(500*time.Millisecond))) || (!ok && st.expires != nil) {
 			answered = true
 		}
 	}
