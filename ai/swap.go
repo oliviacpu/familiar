@@ -257,7 +257,6 @@ func (c *Collector) readBackend(ctx context.Context, e *engine, now time.Time, v
 	fs.backendFor = cur
 	v.Backend = fs.backend
 	e.samp.server = map[string]string{BackendPolyStrata: "PolyStrata", BackendLlama: "llama-server", BackendMLX: "the MLX server"}[fs.backend]
-	e.samp.sized = fs.backend != BackendMLX // what the MLX server's n_prompt_tokens means isn't known
 
 	var sl *slot
 	switch fs.backend {

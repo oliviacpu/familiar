@@ -186,8 +186,9 @@ func TestRecordsStatusAndAPI(t *testing.T) {
 // While a request's prompt is read, its live prompt_tokens is the prompt's
 // size where the server says (llama-server's n_prompt_tokens, PolyStrata's
 // prompt_tokens), so read_tokens of prompt_tokens is how far it has got.
-// Once it writes, the prompt is what was read, as before; the MLX server's
-// n_prompt_tokens isn't taken.
+// Once it writes, the prompt is what was read, as before. The Mac's oMLX
+// says its size too (LocalAI's omlx-launch.py /slots, since 2026-12-04);
+// a server that leaves n_prompt_tokens out (mlx-lm's launch.py) has none.
 func TestSamplerPromptSizeWhileReading(t *testing.T) {
 	sized := func(task int, busy bool, processed, cache, decoded, prompt int) *slot {
 		s := lslot(task, busy, processed, cache, decoded)
@@ -220,10 +221,14 @@ func TestSamplerPromptSizeWhileReading(t *testing.T) {
 		t.Errorf("PolyStrata reading: %+v", c)
 	}
 	m := newSampler(time.Second, "the MLX server")
-	m.sized = false
 	m.observe(at(0), sized(1, true, 500, 30000, 0, 40000), "m")
-	if c := m.live.Current; c == nil || c.Prompt != nil {
-		t.Errorf("MLX: %+v", c)
+	if c := m.live.Current; c == nil || !is(c.Prompt, 40000) || !is(c.Read, 30500) {
+		t.Errorf("oMLX reading: %+v", c)
+	}
+	u := newSampler(time.Second, "the MLX server")
+	u.observe(at(0), lslot(1, true, 500, 30000, 0), "m")
+	if c := u.live.Current; c == nil || c.Prompt != nil {
+		t.Errorf("no size said: %+v", c)
 	}
 }
 

@@ -109,7 +109,7 @@ type running struct {
 	startSeen   bool // a sample just before it was idle or another request, so start is within a poll
 	model       string
 	prompt      *int // known once writing starts
-	size        *int // the prompt's size while it's read, where the server says (sized)
+	size        *int // the prompt's size while it's read, where the server says (n_prompt_tokens)
 	cached      int
 	processed   int // prompt tokens read so far, cached ones included
 	decoded     int
@@ -139,7 +139,6 @@ const (
 type sampler struct {
 	poll      time.Duration
 	server    string // for its note: PolyStrata, llama-server
-	sized     bool   // its slot's n_prompt_tokens is the prompt's size while it's read: PolyStrata's and llama-server's
 	live      Live
 	cur       *running
 	recent    []Request // newest first
@@ -157,7 +156,7 @@ type sampler struct {
 }
 
 func newSampler(poll time.Duration, server string) *sampler {
-	return &sampler{poll: poll, server: server, sized: true, live: Live{Phase: PhaseIdle}}
+	return &sampler{poll: poll, server: server, live: Live{Phase: PhaseIdle}}
 }
 
 func (s *sampler) busy() bool { return s.cur != nil }
@@ -218,7 +217,7 @@ func (s *sampler) observe(t time.Time, sl *slot, model string) *Request {
 		}
 		// While it reads, the prompt's size, where the server says: n_prompt_tokens
 		// runs ahead of what's read then (and grows with what's written after).
-		if n := intp(sl.NPrompt); s.sized && n != nil && *n >= read && *n > 0 {
+		if n := intp(sl.NPrompt); n != nil && *n >= read && *n > 0 {
 			c.size = n
 		}
 	}
