@@ -392,7 +392,7 @@ func (a *agent) stopAI() {
 // which by then has it. It never waits for the broker: it's called from the
 // collector's reads.
 func (a *agent) publishLive(u ai.LiveUpdate) {
-	if u.Ended != nil {
+	if u.Ended != nil || u.Answered {
 		go a.publishAI(context.Background())
 	}
 	msg, busy := liveMessage(a.aiSnapshot(), &u)

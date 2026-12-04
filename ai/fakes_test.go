@@ -297,8 +297,9 @@ type fakeOllama struct {
 
 	mu       sync.Mutex
 	loaded   bool
-	nameless bool // /api/ps lists a model with no name
-	noTags   bool // /api/tags lists none
+	nameless bool   // /api/ps lists a model with no name
+	noTags   bool   // /api/tags lists none
+	expires  string // the loaded model's expires_at, when set
 	bad      []string
 	paths    []string
 }
@@ -341,8 +342,12 @@ func (f *fakeOllama) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			models = append(models, map[string]any{"model": "qwen3:8b", "size": 6654289920, "context_length": 16384})
 		}
 		if f.loaded {
+			expires := "2026-11-30T12:05:00.000000-06:00"
+			if f.expires != "" {
+				expires = f.expires
+			}
 			models = append(models, map[string]any{"name": "qwen3:8b", "model": "qwen3:8b", "size": 6654289920, "size_vram": 6654289920,
-				"context_length": 16384, "expires_at": "2026-11-30T12:05:00.000000-06:00", "details": details})
+				"context_length": 16384, "expires_at": expires, "details": details})
 		}
 		reply(w, 200, map[string]any{"models": models})
 	default:

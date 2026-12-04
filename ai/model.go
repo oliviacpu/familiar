@@ -205,6 +205,9 @@ type LiveUpdate struct {
 	At     time.Time `json:"at"`
 	Live   Live      `json:"live"`
 	Ended  *Request  `json:"ended,omitempty"`
+	// Answered: an engine Familiar can't follow live (Ollama) has answered a
+	// call since the last read, so the snapshot has news to send now.
+	Answered bool `json:"-"`
 }
 
 // Router is LocalAI's router on the Mac: the model calls it carries, to
