@@ -203,9 +203,9 @@ func TestOllama(t *testing.T) {
 
 // TestOllamaAnswered: Ollama says nothing while it works, but each call it
 // finishes moves the model's expiry later. A later expiry than the last read's
-// is a call answered: onLive hears it after the view is stored, and Ollama is
-// read at the busy pace for 30 s. The first read, and an expiry that stays,
-// aren't calls.
+// is a call answered, and so is a model loaded since the last read: onLive
+// hears it after the view is stored, and Ollama is read at the busy pace for
+// 30 s. The first read, an expiry that stays and an unload aren't calls.
 func TestOllamaAnswered(t *testing.T) {
 	clk := newClock()
 	f := newFakeOllama(t)
@@ -234,6 +234,20 @@ func TestOllamaAnswered(t *testing.T) {
 	clk.add(31 * time.Second)
 	if next := c.refresh(ctx, e, onLive); len(heard) != 1 || next != c.idle {
 		t.Errorf("30 s on with no call: heard %d, next %v", len(heard), next)
+	}
+	f.mu.Lock()
+	f.loaded = false
+	f.mu.Unlock()
+	clk.add(5 * time.Second)
+	if c.refresh(ctx, e, onLive); len(heard) != 1 {
+		t.Errorf("an unload: heard %+v", heard[1:])
+	}
+	f.mu.Lock()
+	f.loaded = true
+	f.mu.Unlock()
+	clk.add(5 * time.Second)
+	if next := c.refresh(ctx, e, onLive); len(heard) != 2 || !heard[1].Answered || next != c.poll {
+		t.Errorf("loaded again, for a call: heard %+v, next %v", heard, next)
 	}
 	if bad := f.violations(); len(bad) > 0 {
 		t.Errorf("asked %v", bad)
