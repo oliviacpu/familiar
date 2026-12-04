@@ -26,20 +26,30 @@ type ollamaState struct {
 	versionAt time.Time
 	tags      []ollamaModel
 	tagsAt    time.Time
+	expires   map[string]time.Time // each loaded model's expiry at the last read
+	answered  time.Time            // when a read last found a call answered
 }
 
+// answeredFor is how long Ollama is read at the busy pace after a read finds
+// a call answered, so a stream of calls is seen as it goes.
+const answeredFor = 30 * time.Second
+
 // refreshOllama reads Ollama: what's loaded (/api/ps) every time, its version
-// and every model it has (/api/tags) once a minute. Ollama reports no speeds.
-func (c *Collector) refreshOllama(ctx context.Context, e *engine, now time.Time, v *Engine) error {
+// and every model it has (/api/tags) once a minute. Ollama reports no speeds,
+// and nothing while it works: each call it finishes moves the model's
+// expires_at to that call's end plus its keep-alive. So an expiry later than
+// the last read's is a call answered since, which onLive hears (Answered, to
+// send the snapshot now), and Ollama is read at the busy pace for a while.
+func (c *Collector) refreshOllama(ctx context.Context, e *engine, now time.Time, v *Engine) (time.Duration, error) {
 	status, body, err := e.cl.get(ctx, "/api/ps", "")
 	if err != nil {
-		return err
+		return c.idle, err
 	}
 	var ps struct {
 		Models []ollamaModel `json:"models"`
 	}
 	if status != 200 || json.Unmarshal(body, &ps) != nil {
-		return errUnexpected
+		return c.idle, errUnexpected
 	}
 	st := &e.ollama
 	if st.version == "" || now.Sub(st.versionAt) >= slowEvery {
@@ -68,6 +78,23 @@ func (c *Collector) refreshOllama(ctx context.Context, e *engine, now time.Time,
 		st.tagsAt = now
 	}
 	v.Version = st.version
+
+	expires, answered := map[string]time.Time{}, false
+	for _, m := range ps.Models {
+		t, err := time.Parse(time.RFC3339Nano, m.ExpiresAt)
+		if m.Name == "" || err != nil {
+			continue
+		}
+		expires[m.Name] = t
+		if was, ok := st.expires[m.Name]; ok && t.After(was.Add(500*time.Millisecond)) {
+			answered = true
+		}
+	}
+	st.expires = expires
+	if answered {
+		st.answered = now
+		e.out = append(e.out, LiveUpdate{Engine: e.cfg.Name, At: now, Live: Live{Phase: PhaseIdle}, Answered: true})
+	}
 
 	loaded, onDisk := map[string]ollamaModel{}, map[string]*float64{}
 	for _, m := range ps.Models {
@@ -118,5 +145,8 @@ func (c *Collector) refreshOllama(ctx context.Context, e *engine, now time.Time,
 		}
 		v.Context = contextOf(window, nil)
 	}
-	return nil
+	if !st.answered.IsZero() && now.Sub(st.answered) < answeredFor {
+		return c.poll, nil
+	}
+	return c.idle, nil
 }

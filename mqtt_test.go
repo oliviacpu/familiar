@@ -962,6 +962,14 @@ func TestAITopics(t *testing.T) {
 		t.Errorf("held back only %v", d)
 	}
 
+	// Ollama answering a call sends the snapshot too (in its turn), and nothing on ai/live.
+	time.Sleep(450 * time.Millisecond)
+	a.publishLive(ai.LiveUpdate{Engine: "ollama", At: time.Now(), Live: ai.Live{Phase: ai.PhaseIdle}, Answered: true})
+	waitFor(t, "the snapshot after Ollama answered", func() bool { return len(b.messages(aiTopic)) == 4 })
+	if n := len(b.messages(liveTopic)); n != 3 {
+		t.Errorf("Ollama answering sent %d live messages, want none", n-3)
+	}
+
 	if _, ok := transport(newMobileApp("http://127.0.0.1:1", "fake-hook")).(topics); ok {
 		t.Error("the webhook has topics")
 	}

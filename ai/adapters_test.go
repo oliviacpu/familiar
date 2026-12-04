@@ -201,6 +201,45 @@ func TestOllama(t *testing.T) {
 	}
 }
 
+// TestOllamaAnswered: Ollama says nothing while it works, but each call it
+// finishes moves the model's expiry later. A later expiry than the last read's
+// is a call answered: onLive hears it after the view is stored, and Ollama is
+// read at the busy pace for 30 s. The first read, and an expiry that stays,
+// aren't calls.
+func TestOllamaAnswered(t *testing.T) {
+	clk := newClock()
+	f := newFakeOllama(t)
+	f.loaded = true
+	c, _ := testCollector(t, clk, []EngineConfig{{Name: "ollama", Kind: KindOllama, URL: f.srv.URL}}, nil)
+	var heard []LiveUpdate
+	onLive := func(u LiveUpdate) { heard = append(heard, u) }
+	e := c.engines[0]
+	ctx := context.Background()
+	c.Once(ctx) // the first read: a sighting, not a call
+	clk.add(5 * time.Second)
+	if next := c.refresh(ctx, e, onLive); len(heard) != 0 || next != c.idle {
+		t.Fatalf("the same expiry: heard %+v, next %v", heard, next)
+	}
+	f.mu.Lock()
+	f.expires = "2026-11-30T12:05:07.500000-06:00"
+	f.mu.Unlock()
+	clk.add(5 * time.Second)
+	next := c.refresh(ctx, e, onLive)
+	if len(heard) != 1 || !heard[0].Answered || heard[0].Engine != "ollama" || heard[0].Ended != nil || next != c.poll {
+		t.Fatalf("a later expiry: heard %+v, next %v", heard, next)
+	}
+	if v := engineNamed(t, c.Snapshot(), "ollama"); v.Models[0].ExpiresAt == nil || v.Models[0].ExpiresAt.Second() != 7 {
+		t.Errorf("the view heard about wasn't stored first: %+v", v.Models[0])
+	}
+	clk.add(31 * time.Second)
+	if next := c.refresh(ctx, e, onLive); len(heard) != 1 || next != c.idle {
+		t.Errorf("30 s on with no call: heard %d, next %v", len(heard), next)
+	}
+	if bad := f.violations(); len(bad) > 0 {
+		t.Errorf("asked %v", bad)
+	}
+}
+
 // TestOllamaNamelessModel: an /api/ps entry without a name is skipped, and
 // neither crashes the collector nor makes a model on disk the loaded one.
 func TestOllamaNamelessModel(t *testing.T) {

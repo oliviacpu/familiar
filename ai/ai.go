@@ -527,7 +527,7 @@ func (c *Collector) read(ctx context.Context, e *engine, onLive func(LiveUpdate)
 	case KindSwap:
 		next, err = c.refreshFront(ctx, e, now, &v, onLive)
 	case KindOllama:
-		err = c.refreshOllama(ctx, e, now, &v)
+		next, err = c.refreshOllama(ctx, e, now, &v)
 	case KindLlama:
 		next, err = c.refreshLlama(ctx, e, now, &v, onLive)
 	case KindLlamaRouter:
